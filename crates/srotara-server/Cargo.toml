@@ -11,11 +11,15 @@ build = "build.rs"
 [dependencies]
 srotara-api.workspace = true
 srotara-catalog.workspace = true
+srotara-engine.workspace = true
 srotara-observability.workspace = true
 srotara-storage.workspace = true
 bytes.workspace = true
+base64.workspace = true
+async-stream.workspace = true
 clap.workspace = true
 fs2.workspace = true
+futures-util.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,7 +34,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 srotara-testkit.workspace = true
-futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

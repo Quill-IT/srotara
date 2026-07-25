@@ -4,6 +4,7 @@ members = [
     "crates/srotara-api",
     "crates/srotara-benchmarks",
     "crates/srotara-catalog",
+    "crates/srotara-engine",
     "crates/srotara-functions",
     "crates/srotara-index",
     "crates/srotara-observability",
@@ -25,11 +26,15 @@ authors = ["Quill IT"]
 [workspace.dependencies]
 srotara-api = { path = "crates/srotara-api", version = "=0.1.0-alpha.1" }
 srotara-catalog = { path = "crates/srotara-catalog", version = "=0.1.0-alpha.1" }
+srotara-engine = { path = "crates/srotara-engine", version = "=0.1.0-alpha.1" }
+srotara-index = { path = "crates/srotara-index", version = "=0.1.0-alpha.1" }
 srotara-observability = { path = "crates/srotara-observability", version = "=0.1.0-alpha.1" }
 srotara-storage = { path = "crates/srotara-storage", version = "=0.1.0-alpha.1" }
 srotara-testkit = { path = "crates/srotara-testkit", version = "=0.1.0-alpha.1" }
 async-stream = "0.3.6"
+base64 = "0.22.1"
 bytes = "1.10.1"
+chrono = { version = "0.4.41", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5.42", features = ["derive"] }
 crc32c = "0.6.8"
 fs2 = "0.4.3"

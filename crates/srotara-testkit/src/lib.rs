@@ -32,6 +32,10 @@ pub struct TestServerOptions {
     pub data_dir: Option<PathBuf>,
     /// Maximum decoded message size.
     pub max_decoding_message_bytes: usize,
+    /// Mapped recovery-log bytes for active test collections.
+    pub recovery_log_bytes: usize,
+    /// Mapped primary-delta bytes for active test collections.
+    pub primary_delta_bytes: usize,
     /// Unique logical node identity.
     pub node_id: String,
     /// Bootstrap collections reconciled before readiness.
@@ -48,6 +52,8 @@ impl Default for TestServerOptions {
             listen: "127.0.0.1:0".to_owned(),
             data_dir: None,
             max_decoding_message_bytes: 65_536,
+            recovery_log_bytes: 4 * 1024 * 1024,
+            primary_delta_bytes: 4 * 1024 * 1024,
             node_id: format!("test-node-{}", Uuid::new_v4()),
             collections: Vec::new(),
             environment: BTreeMap::new(),
@@ -62,6 +68,7 @@ struct TestConfig<'a> {
     node_id: &'a str,
     data_dir: &'a Path,
     grpc: GrpcConfig<'a>,
+    storage: StorageConfig,
     shutdown_grace_ms: u64,
     log: LogConfig<'a>,
     ready_file: &'a Path,
@@ -81,6 +88,13 @@ struct GrpcConfig<'a> {
 #[derive(Debug, Serialize)]
 struct TlsConfig {
     enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageConfig {
+    recovery_log_bytes: usize,
+    primary_delta_bytes: usize,
+    flush_interval_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -386,6 +400,11 @@ pub fn write_config(
             max_concurrent_requests: 1_024,
             request_timeout_ms: 30_000,
             tls: TlsConfig { enabled: false },
+        },
+        storage: StorageConfig {
+            recovery_log_bytes: options.recovery_log_bytes,
+            primary_delta_bytes: options.primary_delta_bytes,
+            flush_interval_ms: 10,
         },
         shutdown_grace_ms: 5_000,
         log: LogConfig {

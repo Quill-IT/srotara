@@ -10,6 +10,10 @@ grpc:
   request_timeout_ms: 30000
   tls:
     enabled: false
+storage:
+  recovery_log_bytes: 268435456
+  primary_delta_bytes: 268435456
+  flush_interval_ms: 50
 shutdown_grace_ms: 5000
 log:
   filter: info

@@ -1,8 +1,8 @@
 # Srotara
 
-Srotara is a source-available, mmap-native cache engine written in Rust. Phase 1 establishes its
-versioned gRPC API, secure server lifecycle, mmap-native Storage Format V1, persistent collection
-catalog, normalized schemas, and cross-platform release pipeline.
+Srotara is a source-available, mmap-native cache engine written in Rust. Phase 2 adds typed
+document storage, primary-key CRUD, streaming ingestion, cache recovery, and immutable mapped
+sealing to the Phase 1 catalog and lifecycle foundation.
 
 The server and core-engine source are licensed under the Server Side Public License,
 Version 1 (SSPL v1.0). This project is source-available and is not described as OSI open
@@ -12,12 +12,19 @@ source.
 
 - Versioned `srotara.v1` Protobuf API
 - Server information, liveness, readiness, graceful shutdown, and standard gRPC health
-- Collection administration and future document/query services with typed error details
+- Collection administration and document services with typed error details
 - YAML configuration with strict version and field validation
 - YAML and gRPC collection creation with identical schema normalization
 - Persistent generation-numbered catalog and per-collection manifests
 - Collection get/list/delete, expiration versioning, operation status, and storage status
 - Checked little-endian V1 headers, CRC32C blocks, SHA-256 references, and read-only mappings
+- Canonical scalar/array record encoding with stable document IDs, versions, tombstones, and TTL
+  metadata
+- Mmap-native recovery logs, bounded primary deltas, immutable primary indexes, and dense
+  document-ID tables
+- Unary and streaming gRPC put, get, batch-get, and delete operations
+- Cache-async visible/durable sequences, background flush, valid-prefix crash recovery, and basic
+  sealing
 - Loopback-only plaintext development listener
 - Exclusive data-directory locking
 - Structured JSON logging and request IDs
@@ -25,8 +32,8 @@ source.
 - Deterministic datasets plus lifecycle, catalog, and primary-layout load tests
 - Windows x64 and Linux x64 package workflows
 
-Document records and primary indexes begin in Phase 2; query execution begins in Phase 3. The
-engine does not introduce temporary heap-native canonical storage.
+Equality query execution begins in Phase 3. The engine does not introduce a heap-wide canonical
+key map.
 
 ## Build
 
@@ -66,6 +73,7 @@ an OS-assigned port and an isolated temporary data directory.
 ```text
 cargo test -p srotara-server --test lifecycle --locked
 cargo test -p srotara-server --test catalog --locked
+cargo test -p srotara-server --test documents --locked -- --test-threads=4
 cargo test -p srotara-storage --test golden --locked
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```
@@ -96,6 +104,17 @@ cargo run --release --locked -p srotara-benchmarks --bin primary-layout-bench --
 The nightly native pipeline also starts the release server with 10,000 YAML-defined collections,
 paginates them through the generated Python gRPC driver, runs parallel mapped catalog reads during
 isolated create/delete churn, and records RSS, mapped bytes, handle stability, and latency.
+
+Run the Phase 2 public-driver load gate (the default is one million streamed documents):
+
+```text
+python clients/python/document_load.py \
+  --server target/release/srotara-server \
+  --records 1000000 \
+  --reads 100000 \
+  --read-workers 16 \
+  --output artifacts/phase2-document-load.json
+```
 
 See `docs/storage-format-v1.md`, `docs/platform-support.md`, and the accepted architecture
 decisions under `docs/adr/`.

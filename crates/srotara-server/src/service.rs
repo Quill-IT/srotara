@@ -1,8 +1,14 @@
+use std::collections::{HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use futures_util::Stream;
 use prost::Message;
+use serde_json::{Map, Number, Value};
 use srotara_api::v1 as api;
 use srotara_api::v1::collection_service_server::CollectionService;
 use srotara_api::v1::document_service_server::DocumentService;
@@ -11,6 +17,9 @@ use srotara_api::v1::query_service_server::QueryService;
 use srotara_api::{API_VERSION, STORAGE_FORMAT_VERSION};
 use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
+use srotara_engine::{
+    Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput, PrimaryKey,
+};
 use tokio::sync::watch;
 use tonic::{Code, Request, Response, Status};
 use tracing::{info, warn};
@@ -25,16 +34,23 @@ pub struct ServiceState {
     ready: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
     catalog: Arc<Catalog>,
+    document_engine: Arc<DocumentEngine>,
 }
 
 impl ServiceState {
     /// Creates one node-local service state after catalog recovery.
-    pub fn new(node_id: String, shutdown: watch::Sender<bool>, catalog: Arc<Catalog>) -> Self {
+    pub fn new(
+        node_id: String,
+        shutdown: watch::Sender<bool>,
+        catalog: Arc<Catalog>,
+        document_engine: Arc<DocumentEngine>,
+    ) -> Self {
         Self {
             node_id: Arc::from(node_id),
             ready: Arc::new(AtomicBool::new(false)),
             shutdown,
             catalog,
+            document_engine,
         }
     }
 
@@ -101,6 +117,26 @@ impl ServiceState {
             })?;
         result.map_err(|error| catalog_status(error, request_id))
     }
+
+    async fn engine_call<T, F>(&self, request_id: &str, operation: F) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&DocumentEngine) -> Result<T, EngineError> + Send + 'static,
+    {
+        let engine = Arc::clone(&self.document_engine);
+        let result = tokio::task::spawn_blocking(move || operation(&engine))
+            .await
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "document worker failed",
+                    request_id.to_owned(),
+                    false,
+                )
+            })?;
+        result.map_err(|error| engine_status(error, request_id))
+    }
 }
 
 #[tonic::async_trait]
@@ -129,7 +165,11 @@ impl LifecycleService for ServiceState {
                     "mmap-catalog-v1".to_owned(),
                     "collection-admin-v1".to_owned(),
                     "yaml-bootstrap-v1".to_owned(),
-                    "document-placeholder-v1".to_owned(),
+                    "document-crud-v1".to_owned(),
+                    "document-json-v1".to_owned(),
+                    "document-typed-v1".to_owned(),
+                    "bulk-ingestion-v1".to_owned(),
+                    "cache-async-v1".to_owned(),
                     "query-placeholder-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
@@ -362,8 +402,14 @@ impl CollectionService for ServiceState {
     ) -> Result<Response<api::CollectionStatus>, Status> {
         let request_id = self.request_id(&request);
         let name = request.into_inner().name;
+        let catalog_name = name.clone();
         let status = self
-            .catalog_call(&request_id, move |catalog| catalog.collection_status(&name))
+            .catalog_call(&request_id, move |catalog| {
+                catalog.collection_status(&catalog_name)
+            })
+            .await?;
+        let storage = self
+            .engine_call(&request_id, move |engine| engine.status(&name))
             .await?;
         Ok(self.response(
             api::CollectionStatus {
@@ -372,12 +418,15 @@ impl CollectionService for ServiceState {
                 ready: status.ready,
                 manifest_generation: status.manifest_generation,
                 config_version: status.config_version,
-                visible_sequence: status.visible_sequence,
-                durable_sequence: status.durable_sequence,
-                mutable_segment_state: status.mutable_segment_state.to_owned(),
-                index_state: status.index_state.to_owned(),
+                visible_sequence: storage.visible_sequence,
+                durable_sequence: storage.durable_sequence,
+                mutable_segment_state: format!("mapped-generation-{}", storage.generation),
+                index_state: "primary-ready".to_owned(),
                 pending_reclamation: status.pending_reclamation,
-                degraded_reason: status.degraded_reason.unwrap_or_default(),
+                degraded_reason: storage
+                    .degraded_reason
+                    .or(status.degraded_reason)
+                    .unwrap_or_default(),
                 request_id: request_id.clone(),
             },
             &request_id,
@@ -410,11 +459,282 @@ impl CollectionService for ServiceState {
 
 #[tonic::async_trait]
 impl DocumentService for ServiceState {
+    type PutDocumentsStream =
+        Pin<Box<dyn Stream<Item = Result<api::PutDocumentResult, Status>> + Send + 'static>>;
+
     async fn put_document(
         &self,
         request: Request<api::PutDocumentRequest>,
     ) -> Result<Response<api::DocumentResponse>, Status> {
-        Err(self.unimplemented(&request, "document storage begins in Phase 2"))
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let collection = input.collection;
+        let document = document_input_json(input.document).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::SchemaViolation,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let expiration = expiration_input(input.expiration).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidExpiration,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let stored = self
+            .engine_call(&request_id, move |engine| {
+                engine.put_json(&collection, &document, expiration)
+            })
+            .await?;
+        info!(
+            request_id,
+            collection = stored.collection,
+            operation = "put_document",
+            commit_sequence = stored.metadata.commit_sequence,
+            "request_completed"
+        );
+        Ok(self.response(api_document(stored, request_id.clone()), &request_id))
+    }
+
+    async fn put_documents(
+        &self,
+        request: Request<tonic::Streaming<api::PutDocumentItem>>,
+    ) -> Result<Response<Self::PutDocumentsStream>, Status> {
+        let request_id = self.request_id(&request);
+        let mut input = request.into_inner();
+        let state = self.clone();
+        let output_request_id = request_id.clone();
+        let output = async_stream::stream! {
+            let mut item_ids = HashSet::new();
+            let mut item_id_order = VecDeque::new();
+            let mut item_count = 0_u64;
+            loop {
+                let item = match input.message().await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(error) => {
+                        yield Err(error);
+                        break;
+                    }
+                };
+                item_count = item_count.saturating_add(1);
+                let item_id = item.item_id;
+                if !valid_correlation_id(&item_id) || !item_ids.insert(item_id.clone()) {
+                    yield Ok(api::PutDocumentResult {
+                        item_id,
+                        document: None,
+                        error: Some(api_error_detail(
+                            api::ErrorCode::DuplicateItemId,
+                            "bulk item ID is invalid or duplicated",
+                            &output_request_id,
+                            false,
+                        )),
+                    });
+                    continue;
+                }
+                item_id_order.push_back(item_id.clone());
+                if item_id_order.len() > 4_096
+                    && let Some(expired) = item_id_order.pop_front()
+                {
+                    item_ids.remove(&expired);
+                }
+                let document = match document_input_json(item.document) {
+                    Ok(document) => document,
+                    Err(reason) => {
+                        yield Ok(api::PutDocumentResult {
+                            item_id,
+                            document: None,
+                            error: Some(api_error_detail(
+                                api::ErrorCode::SchemaViolation,
+                                reason,
+                                &output_request_id,
+                                false,
+                            )),
+                        });
+                        continue;
+                    }
+                };
+                let expiration = match expiration_input(item.expiration) {
+                    Ok(expiration) => expiration,
+                    Err(reason) => {
+                        yield Ok(api::PutDocumentResult {
+                            item_id,
+                            document: None,
+                            error: Some(api_error_detail(
+                                api::ErrorCode::InvalidExpiration,
+                                reason,
+                                &output_request_id,
+                                false,
+                            )),
+                        });
+                        continue;
+                    }
+                };
+                let collection = item.collection;
+                let engine = Arc::clone(&state.document_engine);
+                let result = tokio::task::spawn_blocking(move || {
+                    engine.put_json(&collection, &document, expiration)
+                })
+                .await;
+                match result {
+                    Ok(Ok(document)) => yield Ok(api::PutDocumentResult {
+                        item_id,
+                        document: Some(api_document(document, output_request_id.clone())),
+                        error: None,
+                    }),
+                    Ok(Err(error)) => yield Ok(api::PutDocumentResult {
+                        item_id,
+                        document: None,
+                        error: Some(engine_error_detail(error, &output_request_id)),
+                    }),
+                    Err(_) => yield Err(typed_status(
+                        Code::Internal,
+                        api::ErrorCode::Internal,
+                        "bulk document worker failed",
+                        output_request_id.clone(),
+                        false,
+                    )),
+                }
+            }
+            info!(
+                request_id = output_request_id,
+                operation = "put_documents",
+                item_count,
+                "stream_completed"
+            );
+        };
+        Ok(self.response(Box::pin(output), &request_id))
+    }
+
+    async fn get_document(
+        &self,
+        request: Request<api::GetDocumentRequest>,
+    ) -> Result<Response<api::DocumentResponse>, Status> {
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let collection = input.collection;
+        let key = primary_key(input.key).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let fields = input.fields;
+        let document = self
+            .engine_call(&request_id, move |engine| {
+                engine.get(&collection, &key, &fields)
+            })
+            .await?;
+        Ok(self.response(api_document(document, request_id.clone()), &request_id))
+    }
+
+    async fn batch_get_documents(
+        &self,
+        request: Request<api::BatchGetDocumentsRequest>,
+    ) -> Result<Response<api::BatchGetDocumentsResponse>, Status> {
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        if input.items.is_empty() || input.items.len() > srotara_engine::MAX_BATCH_ITEMS {
+            return Err(typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidBatch,
+                "batch item count is invalid",
+                request_id,
+                false,
+            ));
+        }
+        let mut ids = HashSet::with_capacity(input.items.len());
+        let mut item_ids = Vec::with_capacity(input.items.len());
+        let mut keys = Vec::with_capacity(input.items.len());
+        for item in input.items {
+            if !valid_correlation_id(&item.item_id) || !ids.insert(item.item_id.clone()) {
+                return Err(typed_status(
+                    Code::InvalidArgument,
+                    api::ErrorCode::InvalidBatch,
+                    "batch item IDs must be unique and bounded",
+                    request_id,
+                    false,
+                ));
+            }
+            item_ids.push(item.item_id);
+            keys.push(primary_key(item.key).map_err(|reason| {
+                typed_status(
+                    Code::InvalidArgument,
+                    api::ErrorCode::InvalidArgument,
+                    reason,
+                    request_id.clone(),
+                    false,
+                )
+            })?);
+        }
+        let collection = input.collection;
+        let fields = input.fields;
+        let results = self
+            .engine_call(&request_id, move |engine| {
+                engine.batch_get(&collection, &keys, &fields)
+            })
+            .await?;
+        let results = item_ids
+            .into_iter()
+            .zip(results)
+            .map(|(item_id, result)| match result {
+                Ok(document) => api::BatchGetDocumentResult {
+                    item_id,
+                    document: Some(api_document(document, request_id.clone())),
+                    error: None,
+                },
+                Err(error) => api::BatchGetDocumentResult {
+                    item_id,
+                    document: None,
+                    error: Some(engine_error_detail(error, &request_id)),
+                },
+            })
+            .collect();
+        Ok(self.response(
+            api::BatchGetDocumentsResponse {
+                results,
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
+    }
+
+    async fn delete_document(
+        &self,
+        request: Request<api::DeleteDocumentRequest>,
+    ) -> Result<Response<api::DeleteDocumentResponse>, Status> {
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let collection = input.collection;
+        let key = primary_key(input.key).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let result = self
+            .engine_call(&request_id, move |engine| engine.delete(&collection, &key))
+            .await?;
+        Ok(self.response(
+            api::DeleteDocumentResponse {
+                deleted: result.is_some(),
+                metadata: result.map(api_document_metadata),
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
     }
 }
 
@@ -447,6 +767,260 @@ fn collection_definition(
         expiration: expiration_policy(input.expiration)?,
         fields,
     })
+}
+
+fn document_input_json(input: Option<api::DocumentInput>) -> Result<Vec<u8>, &'static str> {
+    let representation = input
+        .and_then(|input| input.representation)
+        .ok_or("document representation is required")?;
+    match representation {
+        api::document_input::Representation::Json(bytes) => {
+            if bytes.is_empty() {
+                Err("JSON document is empty")
+            } else {
+                Ok(bytes)
+            }
+        }
+        api::document_input::Representation::Typed(document) => {
+            let mut object = Map::new();
+            for field in document.fields {
+                if field.name.is_empty() || object.contains_key(&field.name) {
+                    return Err("typed field name is empty or duplicated");
+                }
+                object.insert(field.name, typed_value(field.value)?);
+            }
+            serde_json::to_vec(&Value::Object(object))
+                .map_err(|_| "typed document could not be serialized")
+        }
+    }
+}
+
+fn typed_value(input: Option<api::FieldValue>) -> Result<Value, &'static str> {
+    let kind = input
+        .and_then(|input| input.kind)
+        .ok_or("typed field value is required")?;
+    Ok(match kind {
+        api::field_value::Kind::NullValue(value) => {
+            if api::NullValue::try_from(value).ok() != Some(api::NullValue::Null) {
+                return Err("null field value is invalid");
+            }
+            Value::Null
+        }
+        api::field_value::Kind::StringValue(value)
+        | api::field_value::Kind::DecimalValue(value)
+        | api::field_value::Kind::DateValue(value)
+        | api::field_value::Kind::TimestampValue(value) => Value::String(value),
+        api::field_value::Kind::Int64Value(value) => Value::Number(Number::from(value)),
+        api::field_value::Kind::Float64Value(value) => float_value(value),
+        api::field_value::Kind::BooleanValue(value) => Value::Bool(value),
+        api::field_value::Kind::BytesValue(value) => Value::String(BASE64.encode(value)),
+        api::field_value::Kind::StringArray(values) => {
+            Value::Array(values.values.into_iter().map(Value::String).collect())
+        }
+        api::field_value::Kind::Int64Array(values) => Value::Array(
+            values
+                .values
+                .into_iter()
+                .map(|value| Value::Number(Number::from(value)))
+                .collect(),
+        ),
+        api::field_value::Kind::Float64Array(values) => {
+            Value::Array(values.values.into_iter().map(float_value).collect())
+        }
+        api::field_value::Kind::DecimalArray(values) => {
+            Value::Array(values.values.into_iter().map(Value::String).collect())
+        }
+        api::field_value::Kind::DateArray(values) => {
+            Value::Array(values.values.into_iter().map(Value::String).collect())
+        }
+        api::field_value::Kind::TimestampArray(values) => {
+            Value::Array(values.values.into_iter().map(Value::String).collect())
+        }
+        api::field_value::Kind::BooleanArray(values) => {
+            Value::Array(values.values.into_iter().map(Value::Bool).collect())
+        }
+        api::field_value::Kind::BytesArray(values) => Value::Array(
+            values
+                .values
+                .into_iter()
+                .map(|value| Value::String(BASE64.encode(value)))
+                .collect(),
+        ),
+    })
+}
+
+fn float_value(value: f64) -> Value {
+    Number::from_f64(value).map_or_else(
+        || {
+            Value::String(if value.is_nan() {
+                "NaN".to_owned()
+            } else if value.is_sign_positive() {
+                "Infinity".to_owned()
+            } else {
+                "-Infinity".to_owned()
+            })
+        },
+        Value::Number,
+    )
+}
+
+fn expiration_input(
+    input: Option<api::DocumentExpiration>,
+) -> Result<ExpirationInput, &'static str> {
+    match input.and_then(|input| input.expiration) {
+        None => Ok(ExpirationInput::Default),
+        Some(api::document_expiration::Expiration::TtlSeconds(value)) if value > 0 => {
+            Ok(ExpirationInput::TtlSeconds(value))
+        }
+        Some(api::document_expiration::Expiration::ExpireAtUtcMicros(value)) => {
+            Ok(ExpirationInput::ExpireAtUtcMicros(value))
+        }
+        Some(api::document_expiration::Expiration::TtlSeconds(_)) => {
+            Err("document TTL must be positive")
+        }
+    }
+}
+
+fn primary_key(input: Option<api::PrimaryKey>) -> Result<PrimaryKey, &'static str> {
+    match input.and_then(|input| input.value) {
+        Some(api::primary_key::Value::StringValue(value)) if !value.is_empty() => {
+            Ok(PrimaryKey::String(value))
+        }
+        Some(api::primary_key::Value::Int64Value(value)) => Ok(PrimaryKey::Int64(value)),
+        Some(api::primary_key::Value::BytesValue(value)) if !value.is_empty() => {
+            Ok(PrimaryKey::Bytes(value))
+        }
+        _ => Err("primary key is required and must be non-empty"),
+    }
+}
+
+fn api_document(document: Document, request_id: String) -> api::DocumentResponse {
+    api::DocumentResponse {
+        collection: document.collection,
+        document_json: document.json,
+        metadata: Some(api_document_metadata(document.metadata)),
+        request_id,
+    }
+}
+
+fn api_document_metadata(metadata: DocumentMetadata) -> api::DocumentMetadata {
+    api::DocumentMetadata {
+        document_id: metadata.document_id,
+        document_version: metadata.document_version,
+        commit_sequence: metadata.commit_sequence,
+        effective_expiration_utc_micros: metadata
+            .effective_expiration_utc_micros
+            .unwrap_or(i64::MAX),
+        visible_sequence: metadata.visible_sequence,
+        durable_sequence: metadata.durable_sequence,
+        replaced: metadata.replaced,
+    }
+}
+
+fn engine_status(error: EngineError, request_id: &str) -> Status {
+    let (grpc_code, error_code, reason, retryable) = engine_error_classification(&error);
+    typed_status(
+        grpc_code,
+        error_code,
+        reason,
+        request_id.to_owned(),
+        retryable,
+    )
+}
+
+fn engine_error_detail(error: EngineError, request_id: &str) -> api::ErrorDetail {
+    let (_, code, reason, retryable) = engine_error_classification(&error);
+    api_error_detail(code, reason, request_id, retryable)
+}
+
+fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'static str, bool) {
+    match error {
+        EngineError::CollectionNotFound => (
+            Code::NotFound,
+            api::ErrorCode::CollectionNotFound,
+            "collection not found",
+            false,
+        ),
+        EngineError::DocumentNotFound => (
+            Code::NotFound,
+            api::ErrorCode::DocumentNotFound,
+            "document not found",
+            false,
+        ),
+        EngineError::Schema(_) => (
+            Code::InvalidArgument,
+            api::ErrorCode::SchemaViolation,
+            "document schema validation failed",
+            false,
+        ),
+        EngineError::TypeMismatch(_) => (
+            Code::InvalidArgument,
+            api::ErrorCode::TypeMismatch,
+            "document field type mismatch",
+            false,
+        ),
+        EngineError::InvalidExpiration => (
+            Code::InvalidArgument,
+            api::ErrorCode::InvalidExpiration,
+            "document expiration is invalid",
+            false,
+        ),
+        EngineError::ResourceExhausted => (
+            Code::ResourceExhausted,
+            api::ErrorCode::ResourceExhausted,
+            "document mutable storage is at capacity",
+            true,
+        ),
+        EngineError::FlushFailed => (
+            Code::Unavailable,
+            api::ErrorCode::FlushFailed,
+            "document background flush failed",
+            true,
+        ),
+        EngineError::Primary(_)
+        | EngineError::Recovery(_)
+        | EngineError::Record(_)
+        | EngineError::RecordSegment(_) => (
+            Code::DataLoss,
+            api::ErrorCode::StorageCorruption,
+            "document storage validation failed",
+            false,
+        ),
+        EngineError::Catalog(error) => match error {
+            CatalogError::NotFound => (
+                Code::NotFound,
+                api::ErrorCode::CollectionNotFound,
+                "collection not found",
+                false,
+            ),
+            _ => (
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "catalog operation failed",
+                true,
+            ),
+        },
+        EngineError::Io(_) | EngineError::Poisoned => (
+            Code::Internal,
+            api::ErrorCode::Internal,
+            "document storage operation failed",
+            true,
+        ),
+    }
+}
+
+fn api_error_detail(
+    code: api::ErrorCode,
+    reason: &str,
+    request_id: &str,
+    retryable: bool,
+) -> api::ErrorDetail {
+    api::ErrorDetail {
+        code: code as i32,
+        reason: reason.to_owned(),
+        request_id: request_id.to_owned(),
+        retryable,
+    }
 }
 
 fn field_definition(input: api::FieldDefinition) -> Result<catalog::FieldDefinition, &'static str> {

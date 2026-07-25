@@ -18,6 +18,7 @@ use srotara_api::v1::document_service_server::DocumentServiceServer;
 use srotara_api::v1::lifecycle_service_server::LifecycleServiceServer;
 use srotara_api::v1::query_service_server::QueryServiceServer;
 use srotara_catalog::{Catalog, CatalogError};
+use srotara_engine::{DocumentEngine, EngineConfig, EngineError};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -49,6 +50,9 @@ pub enum ServerError {
     /// YAML definitions conflict with persistent collection schemas.
     #[error("bootstrap collection conflicts: {0}")]
     BootstrapConflicts(String),
+    /// Document storage recovery failed.
+    #[error("document engine startup failed: {0}")]
+    Engine(#[from] EngineError),
 }
 
 /// Machine-readable readiness discovery state.
@@ -77,8 +81,43 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         .await
         .map_err(ServerError::Bind)?;
     let local_address = listener.local_addr().map_err(ServerError::Bind)?;
+    let document_engine = Arc::new(DocumentEngine::open(
+        &config.source.data_dir,
+        Arc::clone(&catalog),
+        EngineConfig {
+            recovery_log_bytes: config.source.storage.recovery_log_bytes,
+            primary_delta_bytes: config.source.storage.primary_delta_bytes,
+        },
+    )?);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = ServiceState::new(config.source.node_id.clone(), shutdown_tx, catalog);
+    let mut flush_shutdown_rx = shutdown_rx.clone();
+    let state = ServiceState::new(
+        config.source.node_id.clone(),
+        shutdown_tx,
+        catalog,
+        Arc::clone(&document_engine),
+    );
+    let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
+    let flush_engine = Arc::clone(&document_engine);
+    let flush_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(flush_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let engine = Arc::clone(&flush_engine);
+                    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || engine.flush_all()).await {
+                        error!(%error, "document_background_flush_failed");
+                    }
+                }
+                changed = flush_shutdown_rx.changed() => {
+                    if changed.is_err() || *flush_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -151,6 +190,11 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         .await;
 
     state.mark_not_ready();
+    flush_task.abort();
+    let final_engine = Arc::clone(&document_engine);
+    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || final_engine.flush_all()).await {
+        error!(%error, "document_final_flush_failed");
+    }
     if let Some(path) = &ready_file {
         remove_ready_file(path);
     }

@@ -20,9 +20,12 @@ service CollectionService {
   rpc GetStorageStatus(GetStorageStatusRequest) returns (StorageStatus);
 }
 
-// Reserved for Phase 2 CRUD and ingestion.
 service DocumentService {
   rpc PutDocument(PutDocumentRequest) returns (DocumentResponse);
+  rpc PutDocuments(stream PutDocumentItem) returns (stream PutDocumentResult);
+  rpc GetDocument(GetDocumentRequest) returns (DocumentResponse);
+  rpc BatchGetDocuments(BatchGetDocumentsRequest) returns (BatchGetDocumentsResponse);
+  rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
 }
 
 // Reserved for Phase 3+ query execution.
@@ -80,6 +83,13 @@ enum ErrorCode {
   ERROR_CODE_STORAGE_CORRUPTION = 12;
   ERROR_CODE_PAGE_TOKEN_INVALID = 13;
   ERROR_CODE_IDEMPOTENCY_CONFLICT = 14;
+  ERROR_CODE_DOCUMENT_NOT_FOUND = 15;
+  ERROR_CODE_TYPE_MISMATCH = 16;
+  ERROR_CODE_INVALID_EXPIRATION = 17;
+  ERROR_CODE_INVALID_BATCH = 18;
+  ERROR_CODE_DUPLICATE_ITEM_ID = 19;
+  ERROR_CODE_DISK_FULL = 20;
+  ERROR_CODE_FLUSH_FAILED = 21;
 }
 
 message ErrorDetail {
@@ -264,13 +274,171 @@ message StorageStatus {
   uint64 active_manifest_file_bytes = 8;
 }
 
+enum NullValue {
+  NULL_VALUE_UNSPECIFIED = 0;
+  NULL_VALUE_NULL = 1;
+}
+
+message StringArray {
+  repeated string values = 1;
+}
+
+message Int64Array {
+  repeated int64 values = 1;
+}
+
+message Float64Array {
+  repeated double values = 1;
+}
+
+message DecimalArray {
+  repeated string values = 1;
+}
+
+message DateArray {
+  repeated string values = 1;
+}
+
+message TimestampArray {
+  repeated string values = 1;
+}
+
+message BooleanArray {
+  repeated bool values = 1;
+}
+
+message BytesArray {
+  repeated bytes values = 1;
+}
+
+message FieldValue {
+  oneof kind {
+    NullValue null_value = 1;
+    string string_value = 2;
+    int64 int64_value = 3;
+    double float64_value = 4;
+    string decimal_value = 5;
+    string date_value = 6;
+    string timestamp_value = 7;
+    bool boolean_value = 8;
+    bytes bytes_value = 9;
+    StringArray string_array = 10;
+    Int64Array int64_array = 11;
+    Float64Array float64_array = 12;
+    DecimalArray decimal_array = 13;
+    DateArray date_array = 14;
+    TimestampArray timestamp_array = 15;
+    BooleanArray boolean_array = 16;
+    BytesArray bytes_array = 17;
+  }
+}
+
+message TypedField {
+  string name = 1;
+  FieldValue value = 2;
+}
+
+message TypedDocument {
+  repeated TypedField fields = 1;
+}
+
+message DocumentInput {
+  oneof representation {
+    bytes json = 1;
+    TypedDocument typed = 2;
+  }
+}
+
+message DocumentExpiration {
+  oneof expiration {
+    uint64 ttl_seconds = 1;
+    int64 expire_at_utc_micros = 2;
+  }
+}
+
+message PrimaryKey {
+  oneof value {
+    string string_value = 1;
+    int64 int64_value = 2;
+    bytes bytes_value = 3;
+  }
+}
+
 message PutDocumentRequest {
   string collection = 1;
-  bytes document = 2;
+  DocumentInput document = 2;
+  DocumentExpiration expiration = 3;
+}
+
+message PutDocumentItem {
+  string item_id = 1;
+  string collection = 2;
+  DocumentInput document = 3;
+  DocumentExpiration expiration = 4;
+}
+
+message DocumentMetadata {
+  uint64 document_id = 1;
+  uint64 document_version = 2;
+  uint64 commit_sequence = 3;
+  int64 effective_expiration_utc_micros = 4;
+  uint64 visible_sequence = 5;
+  uint64 durable_sequence = 6;
+  bool replaced = 7;
 }
 
 message DocumentResponse {
-  string document_id = 1;
+  string collection = 1;
+  bytes document_json = 2;
+  DocumentMetadata metadata = 3;
+  string request_id = 4;
+}
+
+message PutDocumentResult {
+  string item_id = 1;
+  DocumentResponse document = 2;
+  ErrorDetail error = 3;
+}
+
+message GetDocumentRequest {
+  string collection = 1;
+  PrimaryKey key = 2;
+  repeated string fields = 3;
+  bool include_metadata = 4;
+}
+
+message BatchGetDocumentItem {
+  string item_id = 1;
+  PrimaryKey key = 2;
+}
+
+message BatchGetDocumentsRequest {
+  string collection = 1;
+  repeated BatchGetDocumentItem items = 2;
+  repeated string fields = 3;
+  bool include_metadata = 4;
+}
+
+message BatchGetDocumentResult {
+  string item_id = 1;
+  DocumentResponse document = 2;
+  ErrorDetail error = 3;
+}
+
+message BatchGetDocumentsResponse {
+  repeated BatchGetDocumentResult results = 1;
+  string request_id = 2;
+}
+
+message DeleteDocumentRequest {
+  string collection = 1;
+  PrimaryKey key = 2;
+}
+
+message DeleteDocumentResponse {
+  bool deleted = 1;
+  DocumentMetadata metadata = 2;
+  string request_id = 3;
 }
 
 message ExecuteQueryRequest {
