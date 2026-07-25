@@ -2,7 +2,6 @@ syntax = "proto3";
 
 package srotara.v1;
 
-// LifecycleService is the node-local bootstrap and operational surface.
 service LifecycleService {
   rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo);
   rpc Liveness(HealthRequest) returns (HealthResponse);
@@ -10,17 +9,23 @@ service LifecycleService {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 
-// CollectionService is reserved for Phase 1 catalog operations.
 service CollectionService {
   rpc CreateCollection(CreateCollectionRequest) returns (CollectionResponse);
+  rpc GetCollection(GetCollectionRequest) returns (CollectionResponse);
+  rpc ListCollections(ListCollectionsRequest) returns (ListCollectionsResponse);
+  rpc UpdateCollectionExpiration(UpdateCollectionExpirationRequest) returns (CollectionResponse);
+  rpc DeleteCollection(DeleteCollectionRequest) returns (CollectionOperation);
+  rpc GetCollectionOperation(GetCollectionOperationRequest) returns (CollectionOperation);
+  rpc GetCollectionStatus(GetCollectionStatusRequest) returns (CollectionStatus);
+  rpc GetStorageStatus(GetStorageStatusRequest) returns (StorageStatus);
 }
 
-// DocumentService is reserved for Phase 2 CRUD and ingestion.
+// Reserved for Phase 2 CRUD and ingestion.
 service DocumentService {
   rpc PutDocument(PutDocumentRequest) returns (DocumentResponse);
 }
 
-// QueryService is reserved for the Phase 3+ query engine.
+// Reserved for Phase 3+ query execution.
 service QueryService {
   rpc ExecuteQuery(ExecuteQueryRequest) returns (QueryResponse);
 }
@@ -38,6 +43,7 @@ message ServerInfo {
   string node_id = 8;
   repeated string capabilities = 9;
   string request_id = 10;
+  string durability_mode = 11;
 }
 
 message HealthRequest {}
@@ -65,6 +71,15 @@ enum ErrorCode {
   ERROR_CODE_RESOURCE_EXHAUSTED = 3;
   ERROR_CODE_FAILED_PRECONDITION = 4;
   ERROR_CODE_INTERNAL = 5;
+  ERROR_CODE_COLLECTION_ALREADY_EXISTS = 6;
+  ERROR_CODE_COLLECTION_NOT_FOUND = 7;
+  ERROR_CODE_SCHEMA_VIOLATION = 8;
+  ERROR_CODE_INVALID_PRIMARY_KEY_TYPE = 9;
+  ERROR_CODE_CONFIG_VERSION_CONFLICT = 10;
+  ERROR_CODE_FORMAT_VERSION_UNSUPPORTED = 11;
+  ERROR_CODE_STORAGE_CORRUPTION = 12;
+  ERROR_CODE_PAGE_TOKEN_INVALID = 13;
+  ERROR_CODE_IDEMPOTENCY_CONFLICT = 14;
 }
 
 message ErrorDetail {
@@ -74,12 +89,179 @@ message ErrorDetail {
   bool retryable = 4;
 }
 
+enum ValueType {
+  VALUE_TYPE_UNSPECIFIED = 0;
+  VALUE_TYPE_STRING = 1;
+  VALUE_TYPE_INT64 = 2;
+  VALUE_TYPE_FLOAT64 = 3;
+  VALUE_TYPE_DECIMAL = 4;
+  VALUE_TYPE_DATE = 5;
+  VALUE_TYPE_TIMESTAMP = 6;
+  VALUE_TYPE_BOOLEAN = 7;
+  VALUE_TYPE_BYTES = 8;
+}
+
+enum Cardinality {
+  CARDINALITY_UNSPECIFIED = 0;
+  CARDINALITY_SCALAR = 1;
+  CARDINALITY_ARRAY = 2;
+}
+
+enum IndexType {
+  INDEX_TYPE_UNSPECIFIED = 0;
+  INDEX_TYPE_STRING = 1;
+  INDEX_TYPE_NUMERIC = 2;
+  INDEX_TYPE_DATE = 3;
+  INDEX_TYPE_TIMESTAMP = 4;
+}
+
+message IndexDefinition {
+  IndexType type = 1;
+}
+
+enum DocumentOverride {
+  DOCUMENT_OVERRIDE_UNSPECIFIED = 0;
+  DOCUMENT_OVERRIDE_DENY = 1;
+  DOCUMENT_OVERRIDE_SHORTEN_ONLY = 2;
+  DOCUMENT_OVERRIDE_ANY = 3;
+}
+
+message ExpirationPolicy {
+  optional uint64 default_ttl_seconds = 1;
+  optional uint64 max_ttl_seconds = 2;
+  DocumentOverride document_override = 3;
+}
+
+message FieldDefinition {
+  string name = 1;
+  ValueType value_type = 2;
+  Cardinality cardinality = 3;
+  bool key = 4;
+  IndexDefinition index = 5;
+  optional bool nullable = 6;
+  optional uint32 precision = 7;
+  optional uint32 scale = 8;
+}
+
+message CollectionDefinition {
+  string name = 1;
+  uint32 schema_version = 2;
+  ExpirationPolicy expiration = 3;
+  repeated FieldDefinition fields = 4;
+}
+
+message NormalizedField {
+  uint32 field_id = 1;
+  string name = 2;
+  ValueType value_type = 3;
+  Cardinality cardinality = 4;
+  bool key = 5;
+  IndexType index_type = 6;
+  bool indexed = 7;
+  bool nullable = 8;
+  optional uint32 precision = 9;
+  optional uint32 scale = 10;
+}
+
+message CollectionDescriptor {
+  string collection_id = 1;
+  string name = 2;
+  uint32 schema_version = 3;
+  bytes schema_fingerprint = 4;
+  repeated NormalizedField fields = 5;
+  uint64 config_version = 6;
+  ExpirationPolicy expiration = 7;
+  uint64 manifest_generation = 8;
+}
+
 message CreateCollectionRequest {
+  CollectionDefinition collection = 1;
+  string idempotency_key = 2;
+}
+
+message GetCollectionRequest {
   string name = 1;
 }
 
+message ListCollectionsRequest {
+  uint32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListCollectionsResponse {
+  repeated CollectionDescriptor collections = 1;
+  string next_page_token = 2;
+  uint64 catalog_generation = 3;
+  string request_id = 4;
+}
+
+message UpdateCollectionExpirationRequest {
+  string name = 1;
+  uint64 expected_config_version = 2;
+  ExpirationPolicy expiration = 3;
+  string idempotency_key = 4;
+}
+
+message DeleteCollectionRequest {
+  string name = 1;
+  string idempotency_key = 2;
+}
+
+message GetCollectionOperationRequest {
+  string operation_id = 1;
+}
+
+message GetCollectionStatusRequest {
+  string name = 1;
+}
+
+message GetStorageStatusRequest {}
+
 message CollectionResponse {
+  CollectionDescriptor collection = 1;
+  string request_id = 2;
+}
+
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  OPERATION_STATE_PENDING = 1;
+  OPERATION_STATE_COMPLETED = 2;
+  OPERATION_STATE_PENDING_RECLAMATION = 3;
+  OPERATION_STATE_FAILED = 4;
+}
+
+message CollectionOperation {
+  string operation_id = 1;
+  OperationState state = 2;
+  string collection_name = 3;
+  string message = 4;
+  string request_id = 5;
+}
+
+message CollectionStatus {
   string collection_id = 1;
+  string name = 2;
+  bool ready = 3;
+  uint64 manifest_generation = 4;
+  uint64 config_version = 5;
+  uint64 visible_sequence = 6;
+  uint64 durable_sequence = 7;
+  string mutable_segment_state = 8;
+  string index_state = 9;
+  uint64 pending_reclamation = 10;
+  string degraded_reason = 11;
+  string request_id = 12;
+}
+
+message StorageStatus {
+  uint64 catalog_generation = 1;
+  uint64 collection_count = 2;
+  uint64 mapped_bytes = 3;
+  uint64 mapped_file_count = 4;
+  uint32 storage_format_version = 5;
+  string durability_mode = 6;
+  string request_id = 7;
+  uint64 active_manifest_file_bytes = 8;
 }
 
 message PutDocumentRequest {
@@ -99,4 +281,3 @@ message ExecuteQueryRequest {
 message QueryResponse {
   repeated bytes documents = 1;
 }
-

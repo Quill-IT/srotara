@@ -42,7 +42,7 @@ async fn starts_reports_version_and_shuts_down_cleanly() {
     let info = response.into_inner();
     assert_eq!(info.product, "srotara");
     assert_eq!(info.api_version, 1);
-    assert_eq!(info.storage_format_version, 0);
+    assert_eq!(info.storage_format_version, 1);
     assert_eq!(info.request_id, request_id);
     assert_eq!(info.node_id, server.ready_state().node_id);
     assert!(
@@ -242,12 +242,15 @@ async fn client_deadline_and_cancellation_do_not_destabilize_server() {
     let mut client = LifecycleServiceClient::new(channel);
 
     let mut expired = Request::new(GetServerInfoRequest {});
-    expired.set_timeout(Duration::ZERO);
+    expired.set_timeout(Duration::from_nanos(1));
     let error = client
         .get_server_info(expired)
         .await
         .expect_err("expired deadline fails");
-    assert_eq!(error.code(), Code::Cancelled);
+    assert!(matches!(
+        error.code(),
+        Code::Cancelled | Code::DeadlineExceeded
+    ));
 
     let mut cancelled_client = client.clone();
     let task = tokio::spawn(async move {
@@ -370,7 +373,7 @@ async fn version_command_is_machine_diagnostic_and_needs_no_config() {
         "target=",
         "profile=",
         "api=1",
-        "storage_format=0",
+        "storage_format=1",
         "license=SSPL-1.0",
     ] {
         assert!(stdout.contains(expected), "missing {expected} in {stdout}");

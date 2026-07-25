@@ -1,4 +1,4 @@
-name: Phase 0 CI
+name: Phase 1 CI
 
 on:
   pull_request:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phase0-ci-${{ github.ref }}
+  group: phase1-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -38,6 +38,9 @@ jobs:
 
       - name: Unit and component tests
         run: cargo test --workspace --lib --bins --locked
+
+      - name: Compile maintained storage and schema fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 
       - name: Dependency vulnerability, source, and license policy
         run: |
@@ -71,7 +74,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase0-validation-${{ github.sha }}
+          name: phase1-validation-${{ github.sha }}
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
@@ -121,9 +124,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          cargo test -p srotara-server --test lifecycle --locked -- --test-threads=4 2>&1 |
+          cargo test -p srotara-server --tests --locked -- --test-threads=4 2>&1 |
             Tee-Object artifacts/integration-test-output.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cross-platform V1 golden and malformed fixtures
+        run: cargo test -p srotara-storage --test golden --locked
 
       - name: Build tested release binary
         run: cargo build --release --locked --bin srotara-server -p srotara-server
@@ -131,7 +137,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase0-validation-${{ github.sha }}
+          name: phase1-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
@@ -185,6 +191,18 @@ jobs:
             --duration-seconds 10 `
             --output artifacts/phase0-lifecycle-baseline.json
 
+      - name: Primary layout and real-server catalog baselines
+        shell: pwsh
+        run: |
+          cargo run --release --locked -p srotara-benchmarks --bin primary-layout-bench -- `
+            --output artifacts/phase1-primary-layout.json
+          python clients/python/catalog_load.py `
+            --server "${{ matrix.executable }}" `
+            --collections 100 `
+            --churn-operations 25 `
+            --reader-operations 250 `
+            --output artifacts/phase1-catalog-baseline.json
+
       - name: Upload installable package and test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -194,6 +212,8 @@ jobs:
             ${{ matrix.archive_glob }}
             ${{ matrix.archive_glob }}.sha256
             artifacts/phase0-lifecycle-baseline.json
+            artifacts/phase1-primary-layout.json
+            artifacts/phase1-catalog-baseline.json
             artifacts/integration-test-output.txt
             artifacts/test-diagnostics
           if-no-files-found: warn

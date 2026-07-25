@@ -1,5 +1,6 @@
 //! Shared real-process integration-test harness.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use srotara_api::v1::HealthRequest;
 use srotara_api::v1::lifecycle_service_client::LifecycleServiceClient;
+use srotara_catalog::CollectionDefinition;
 use tempfile::TempDir;
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -32,6 +34,10 @@ pub struct TestServerOptions {
     pub max_decoding_message_bytes: usize,
     /// Unique logical node identity.
     pub node_id: String,
+    /// Bootstrap collections reconciled before readiness.
+    pub collections: Vec<CollectionDefinition>,
+    /// Explicit child environment, used by crash-injection tests.
+    pub environment: BTreeMap<String, String>,
 }
 
 impl Default for TestServerOptions {
@@ -43,6 +49,8 @@ impl Default for TestServerOptions {
             data_dir: None,
             max_decoding_message_bytes: 65_536,
             node_id: format!("test-node-{}", Uuid::new_v4()),
+            collections: Vec::new(),
+            environment: BTreeMap::new(),
         }
     }
 }
@@ -57,6 +65,7 @@ struct TestConfig<'a> {
     shutdown_grace_ms: u64,
     log: LogConfig<'a>,
     ready_file: &'a Path,
+    collections: &'a [CollectionDefinition],
 }
 
 #[derive(Debug, Serialize)]
@@ -178,6 +187,7 @@ impl TestServer {
             .stdin(Stdio::null())
             .stdout(Stdio::from(File::create(stdout_path)?))
             .stderr(Stdio::from(File::create(stderr_path)?))
+            .envs(&options.environment)
             .kill_on_drop(true);
         let child = command.spawn()?;
 
@@ -383,6 +393,7 @@ pub fn write_config(
             json: true,
         },
         ready_file: ready_path,
+        collections: &options.collections,
     };
     fs::write(config_path, serde_yaml::to_string(&config)?)?;
     Ok(())

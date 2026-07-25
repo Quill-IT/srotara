@@ -54,6 +54,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --locked -- --test-threads=4
+          cargo check --manifest-path fuzz/Cargo.toml --bins --locked
           cargo build --release --locked -p srotara-server --bin srotara-server
           ./clients/python/generate.ps1
 

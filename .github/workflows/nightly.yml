@@ -1,4 +1,4 @@
-name: Phase 0 nightly load and lifecycle soak
+name: Phase 1 nightly catalog and lifecycle soak
 
 on:
   schedule:
@@ -13,12 +13,16 @@ on:
         description: Concurrent lifecycle load duration
         required: false
         default: "300"
+      collections:
+        description: Empty collection count for catalog restart/load
+        required: false
+        default: "10000"
 
 permissions:
   contents: read
 
 concurrency:
-  group: phase0-nightly
+  group: phase1-nightly
   cancel-in-progress: false
 
 jobs:
@@ -29,6 +33,7 @@ jobs:
     env:
       CYCLES: ${{ inputs.cycles || '100' }}
       DURATION_SECONDS: ${{ inputs.duration_seconds || '300' }}
+      COLLECTIONS: ${{ inputs.collections || '10000' }}
     steps:
       - name: Check out tested commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -46,6 +51,8 @@ jobs:
           sh clients/python/generate.sh
           cargo build --release --locked -p srotara-server --bin srotara-server
           cargo build --release --locked -p srotara-benchmarks --bin lifecycle-load
+          cargo build --release --locked -p srotara-benchmarks --bin catalog-load
+          cargo build --release --locked -p srotara-benchmarks --bin primary-layout-bench
 
       - name: Repeated server lifecycle
         run: |
@@ -63,12 +70,30 @@ jobs:
             --duration-seconds "$DURATION_SECONDS" \
             --output artifacts/phase0-lifecycle-nightly.json
 
+      - name: Ten-thousand collection mmap catalog benchmark
+        run: |
+          target/release/catalog-load \
+            --collections "$COLLECTIONS" \
+            --page-size 250 \
+            --output artifacts/phase1-catalog-in-process.json
+
+      - name: Real-server catalog restart and concurrent churn
+        run: |
+          python clients/python/catalog_load.py \
+            --server target/release/srotara-server \
+            --collections "$COLLECTIONS" \
+            --churn-operations 100 \
+            --reader-operations 1000 \
+            --output artifacts/phase1-catalog-real-server.json
+
+      - name: Frozen primary-index layout benchmark
+        run: target/release/primary-layout-bench --output artifacts/phase1-primary-layout.json
+
       - name: Upload nightly performance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase0-nightly-${{ github.sha }}-${{ github.run_id }}
+          name: phase1-nightly-${{ github.sha }}-${{ github.run_id }}
           path: artifacts
           if-no-files-found: warn
           retention-days: 30
-
