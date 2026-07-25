@@ -1354,6 +1354,7 @@ dependencies = [
  "serde_json",
  "srotara-catalog",
  "srotara-index",
+ "srotara-query",
  "srotara-storage",
  "tempfile",
  "thiserror",
@@ -1389,6 +1390,9 @@ dependencies = [
 [[package]]
 name = "srotara-query"
 version = "0.1.0-alpha.1"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "srotara-server"
@@ -1412,6 +1416,7 @@ dependencies = [
  "srotara-catalog",
  "srotara-engine",
  "srotara-observability",
+ "srotara-query",
  "srotara-storage",
  "srotara-testkit",
  "tempfile",

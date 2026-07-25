@@ -29,6 +29,7 @@ srotara-catalog = { path = "crates/srotara-catalog", version = "=0.1.0-alpha.1" 
 srotara-engine = { path = "crates/srotara-engine", version = "=0.1.0-alpha.1" }
 srotara-index = { path = "crates/srotara-index", version = "=0.1.0-alpha.1" }
 srotara-observability = { path = "crates/srotara-observability", version = "=0.1.0-alpha.1" }
+srotara-query = { path = "crates/srotara-query", version = "=0.1.0-alpha.1" }
 srotara-storage = { path = "crates/srotara-storage", version = "=0.1.0-alpha.1" }
 srotara-testkit = { path = "crates/srotara-testkit", version = "=0.1.0-alpha.1" }
 async-stream = "0.3.6"

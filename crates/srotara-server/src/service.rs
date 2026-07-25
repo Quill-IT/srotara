@@ -20,9 +20,10 @@ use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_engine::{
     Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput, PrimaryKey,
 };
+use srotara_query::{Expression, QueryValue};
 use tokio::sync::watch;
 use tonic::{Code, Request, Response, Status};
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -84,18 +85,6 @@ impl ServiceState {
             response.metadata_mut().insert(REQUEST_ID_HEADER, value);
         }
         response
-    }
-
-    fn unimplemented<T>(&self, request: &Request<T>, reason: &'static str) -> Status {
-        let request_id = self.request_id(request);
-        warn!(request_id, reason, "future_phase_capability_called");
-        typed_status(
-            Code::Unimplemented,
-            api::ErrorCode::Unsupported,
-            "capability is not available in this phase",
-            request_id,
-            false,
-        )
     }
 
     async fn catalog_call<T, F>(&self, request_id: &str, operation: F) -> Result<T, Status>
@@ -170,7 +159,7 @@ impl LifecycleService for ServiceState {
                     "document-typed-v1".to_owned(),
                     "bulk-ingestion-v1".to_owned(),
                     "cache-async-v1".to_owned(),
-                    "query-placeholder-v1".to_owned(),
+                    "query-equality-boolean-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
                 durability_mode: "CACHE_ASYNC".to_owned(),
@@ -740,12 +729,117 @@ impl DocumentService for ServiceState {
 
 #[tonic::async_trait]
 impl QueryService for ServiceState {
+    #[allow(deprecated)]
     async fn execute_query(
         &self,
         request: Request<api::ExecuteQueryRequest>,
     ) -> Result<Response<api::QueryResponse>, Status> {
-        Err(self.unimplemented(&request, "query execution begins in Phase 3"))
+        let request_id = self.request_id(&request);
+        let request = request.into_inner();
+        if !request.query.is_empty() {
+            return Err(typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "legacy opaque query bytes are unsupported",
+                request_id,
+                false,
+            ));
+        }
+        let expression = query_expression(request.expression).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let limit = if request.limit == 0 {
+            100
+        } else {
+            usize::try_from(request.limit).unwrap_or(usize::MAX)
+        };
+        let collection = request.collection;
+        let projection = request.fields;
+        let include_explain = request.explain;
+        let result = self
+            .engine_call(&request_id, move |engine| {
+                engine.query(&collection, &expression, &projection, limit)
+            })
+            .await?;
+        let explain = include_explain.then_some(api::QueryExplain {
+            candidate_documents: result.explain.candidate_documents,
+            validated_documents: result.explain.validated_documents,
+            returned_documents: result.explain.returned_documents,
+            immutable_posting_lookups: result.explain.immutable_posting_lookups,
+            mutable_records_scanned: result.explain.mutable_records_scanned,
+            mapped_index_bytes: result.explain.mapped_index_bytes,
+            plan: result.explain.plan,
+        });
+        Ok(self.response(
+            api::QueryResponse {
+                documents: result
+                    .documents
+                    .into_iter()
+                    .map(|document| document.json)
+                    .collect(),
+                explain,
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
     }
+}
+
+fn query_expression(input: Option<api::QueryExpression>) -> Result<Expression, &'static str> {
+    let node = input
+        .and_then(|expression| expression.node)
+        .ok_or("query expression is required")?;
+    Ok(match node {
+        api::query_expression::Node::Equals(predicate) => Expression::Equals {
+            field: predicate.field,
+            value: query_value(predicate.value)?,
+        },
+        api::query_expression::Node::And(group) => Expression::And(
+            group
+                .children
+                .into_iter()
+                .map(|child| query_expression(Some(child)))
+                .collect::<Result<_, _>>()?,
+        ),
+        api::query_expression::Node::Or(group) => Expression::Or(
+            group
+                .children
+                .into_iter()
+                .map(|child| query_expression(Some(child)))
+                .collect::<Result<_, _>>()?,
+        ),
+        api::query_expression::Node::Not(group) => {
+            Expression::Not(Box::new(query_expression(group.child.map(|child| *child))?))
+        }
+    })
+}
+
+fn query_value(input: Option<api::FieldValue>) -> Result<QueryValue, &'static str> {
+    let kind = input
+        .and_then(|value| value.kind)
+        .ok_or("query equality value is required")?;
+    Ok(match kind {
+        api::field_value::Kind::NullValue(value)
+            if api::NullValue::try_from(value).ok() == Some(api::NullValue::Null) =>
+        {
+            QueryValue::Null
+        }
+        api::field_value::Kind::StringValue(value) => QueryValue::String(value),
+        api::field_value::Kind::Int64Value(value) => QueryValue::Int64(value),
+        api::field_value::Kind::Float64Value(value) => QueryValue::Float64(value),
+        api::field_value::Kind::DecimalValue(value) => QueryValue::Decimal(value),
+        api::field_value::Kind::DateValue(value) => QueryValue::Date(value),
+        api::field_value::Kind::TimestampValue(value) => QueryValue::Timestamp(value),
+        api::field_value::Kind::BooleanValue(value) => QueryValue::Boolean(value),
+        api::field_value::Kind::BytesValue(value) => QueryValue::Bytes(value),
+        _ => return Err("query equality requires one scalar or null value"),
+    })
 }
 
 fn collection_definition(
@@ -947,7 +1041,7 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
             "document not found",
             false,
         ),
-        EngineError::Schema(_) => (
+        EngineError::Schema(_) | EngineError::Query(_) => (
             Code::InvalidArgument,
             api::ErrorCode::SchemaViolation,
             "document schema validation failed",
@@ -978,6 +1072,7 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
             true,
         ),
         EngineError::Primary(_)
+        | EngineError::Equality(_)
         | EngineError::Recovery(_)
         | EngineError::Record(_)
         | EngineError::RecordSegment(_) => (

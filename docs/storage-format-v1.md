@@ -364,17 +364,25 @@ tombstoned IDs use flags and never guess a record reference.
 
 ## 10. Secondary dictionary
 
-Common kind/block kind: `6`. The payload header identifies value type, term count, fixed
-16-byte term-directory offset/length and value-byte offset/length. A term entry stores value offset
-`u64`, value length `u32`, posting ordinal `u32`. Terms use canonical binary ordering for their
-logical type.
+Common kind/block kind: `6`. The 64-byte payload header contains magic `SRTRDCT1`, term count,
+term-directory offset/length, and value-section offset/length. Terms are sorted by
+`(field_id u16, value_type u8, null_flag u8, canonical_value_bytes)`.
+
+Each 48-byte term entry stores the value-relative offset/length, posting representation, absolute
+posting-payload offset/length, cardinality, and minimum document ID. Full canonical bytes are
+compared after binary search; fingerprints are never sufficient for equality.
 
 ## 11. Equality postings
 
-Common kind/block kind: `7`. The posting directory entry stores representation, flags, cardinality,
-offset, and length. Representation `1` is inline up to four document IDs, `2` is sorted delta-free
-`u64` IDs, and `3` is a portable Roaring-style bitmap container defined by container headers rather
-than a native library serialization. Repeated values in one document produce one posting.
+Common kind/block kind: `7`. The 32-byte payload header contains magic `SRTRPST1`, term count, data
+offset, and data length. Dictionary entries address aligned postings directly.
+
+Representation `1` is up to four literal little-endian `u64` IDs. Representation `2` is a first
+literal ID followed by unsigned delta varints. Representation `3` is the portable Srotara
+high-48/low-16 Roaring-style layout whose sorted container directory selects low-16 array or
+8,192-byte bitmap containers. Representation `4` is a base-relative dense bitmap. Repeated values
+in one document produce one posting. Empty generations publish valid empty dictionary/posting
+pairs.
 
 ## 12. Range run
 
@@ -457,6 +465,22 @@ The slot array follows at absolute offset 192. Each slot is 96 bytes:
 
 Canonical keys occupy the remaining mapped region and are verified byte-for-byte. The delta is
 single-writer and bounded by the 70% load factor, 64-probe limit, and mapped key region.
+
+Phase 3 adds two rebuildable mutable-delta roles, each with the same common file kind:
+
+- `SRTREDL1` is an exact-term open-addressed table. Its 64-byte slots store term fingerprint,
+  canonical-value offset/length, field/type/null identity, posting-chain head, cardinality,
+  probe distance, and CRC32C. Full value bytes are verified. The append arena stores aligned term
+  bytes and 24-byte `(document_id, next_offset, CRC32C)` posting nodes. It is bounded by a 70% load
+  factor, 64 probes, and mapping capacity.
+- `SRTRDDL1` is a document-ID open-addressed table. Its 80-byte slots store document ID, current
+  recovery generation/offset/length, schema and document versions, commit sequence, expiration,
+  tombstone flag, probe distance, and CRC32C. It provides direct validation of mutable posting
+  candidates without a record-generation scan.
+
+Both roles are derived from the authoritative recovery generation on restart and are safe to
+discard. Replacement/delete history can leave stale posting nodes; newest document lookup and full
+predicate validation prevent those nodes from affecting results.
 
 ## 16. WebAssembly function
 

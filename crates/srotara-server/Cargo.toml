@@ -13,6 +13,7 @@ srotara-api.workspace = true
 srotara-catalog.workspace = true
 srotara-engine.workspace = true
 srotara-observability.workspace = true
+srotara-query.workspace = true
 srotara-storage.workspace = true
 bytes.workspace = true
 base64.workspace = true

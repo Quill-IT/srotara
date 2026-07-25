@@ -1,15 +1,17 @@
-name: Phase 2 CI
+name: Phase 3 CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "phase/**"
 
 permissions:
   contents: read
 
 concurrency:
-  group: phase2-ci-${{ github.ref }}
+  group: phase3-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -74,7 +76,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase2-validation-${{ github.sha }}
+          name: phase3-validation-${{ github.sha }}
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
@@ -137,7 +139,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase2-validation-${{ github.sha }}
+          name: phase3-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
@@ -213,6 +215,16 @@ jobs:
             --read-workers 8 `
             --output artifacts/phase2-document-load.json
 
+      - name: Phase 3 public-gRPC equality query load gate
+        shell: pwsh
+        run: |
+          python clients/python/query_load.py `
+            --server "${{ matrix.executable }}" `
+            --records 10000 `
+            --randomized-operations 100000 `
+            --server-query-stride 100 `
+            --output artifacts/phase3-query-load.json
+
       - name: Upload installable package and test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -225,6 +237,7 @@ jobs:
             artifacts/phase1-primary-layout.json
             artifacts/phase1-catalog-baseline.json
             artifacts/phase2-document-load.json
+            artifacts/phase3-query-load.json
             artifacts/integration-test-output.txt
             artifacts/test-diagnostics
           if-no-files-found: warn
