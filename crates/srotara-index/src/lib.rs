@@ -1,5 +1,16 @@
 //! Mmap-native primary-index and document-table structures.
 
+mod equality;
+mod mutable_document;
+mod mutable_equality;
+
+pub use equality::{
+    EqualityBuilder, EqualityError, EqualityIndex, EqualityTerm, PostingRepresentation,
+    PublishedEquality,
+};
+pub use mutable_document::MutableDocumentDelta;
+pub use mutable_equality::MutableEqualityDelta;
+
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -1045,6 +1056,11 @@ impl DocumentTable {
         self.base_document_id
             .saturating_add(u64::try_from(self.entry_count).unwrap_or(u64::MAX))
             .saturating_sub(1)
+    }
+
+    /// Lowest ID covered by the dense table.
+    pub fn minimum_document_id(&self) -> u64 {
+        self.base_document_id
     }
 
     /// Mapped file bytes.

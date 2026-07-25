@@ -1,6 +1,6 @@
 //! Single-server document engine over mmap-native records, recovery logs, and primary deltas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -15,9 +15,12 @@ use srotara_catalog::{
     ValueType,
 };
 use srotara_index::{
-    DocumentTable, DocumentTableBuilder, DocumentTableEntry, ImmutablePrimaryBuilder,
-    MutablePrimaryDelta, PrimaryEntry, PrimaryError, PrimaryIndex, PrimaryRecordRef,
+    DocumentTable, DocumentTableBuilder, DocumentTableEntry, EqualityBuilder, EqualityError,
+    EqualityIndex, EqualityTerm, ImmutablePrimaryBuilder, MutableDocumentDelta,
+    MutableEqualityDelta, MutablePrimaryDelta, PrimaryEntry, PrimaryError, PrimaryIndex,
+    PrimaryRecordRef,
 };
+use srotara_query::{Expression, MAX_QUERY_LIMIT, QueryModelError, QueryValue};
 use srotara_storage::{
     MutationFrame, MutationOperation, RecordCardinality, RecordError, RecordField, RecordMetadata,
     RecordSegment, RecordSegmentBuilder, RecordSegmentError, RecordValue, RecordValueType,
@@ -38,6 +41,8 @@ pub const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH_ITEMS: usize = 1_024;
 /// Initial maximum aggregate batch bytes.
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum unique candidates admitted by one equality query.
+pub const MAX_QUERY_CANDIDATES: usize = 10_000_000;
 
 /// Mapped mutable-generation configuration.
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +114,34 @@ pub struct Document {
     pub metadata: DocumentMetadata,
 }
 
+/// Stable query execution counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct QueryExplain {
+    /// Unique candidate identities produced by boolean posting operations.
+    pub candidate_documents: u64,
+    /// Candidate records checked against current primary visibility and predicate values.
+    pub validated_documents: u64,
+    /// Visible documents returned after the limit.
+    pub returned_documents: u64,
+    /// Immutable dictionary/posting probes.
+    pub immutable_posting_lookups: u64,
+    /// Active recovery records examined as the mutable secondary delta.
+    pub mutable_records_scanned: u64,
+    /// Mapped immutable equality bytes consulted by this collection.
+    pub mapped_index_bytes: u64,
+    /// Human-readable deterministic plan summary.
+    pub plan: String,
+}
+
+/// Query result ordered by stable collection-local document ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryResult {
+    /// Stored documents.
+    pub documents: Vec<Document>,
+    /// Execution counters.
+    pub explain: QueryExplain,
+}
+
 /// Per-collection storage status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CollectionStorageStatus {
@@ -155,6 +188,12 @@ pub enum EngineError {
     /// Stable primary structure is corrupt.
     #[error(transparent)]
     Primary(#[from] PrimaryError),
+    /// Exact secondary structure is corrupt or unavailable.
+    #[error(transparent)]
+    Equality(#[from] EqualityError),
+    /// Query expression is invalid or exceeds a resource ceiling.
+    #[error(transparent)]
+    Query(#[from] QueryModelError),
     /// Recovery structure is corrupt or unavailable.
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
@@ -202,6 +241,8 @@ struct CollectionStore {
 struct CollectionState {
     log: RecoveryLog,
     primary: MutablePrimaryDelta,
+    current_documents: MutableDocumentDelta,
+    equality: Option<MutableEqualityDelta>,
     sealed: Vec<SealedGeneration>,
 }
 
@@ -210,6 +251,7 @@ struct SealedGeneration {
     primary: PrimaryIndex,
     documents: DocumentTable,
     records: RecordSegment,
+    equality: Option<EqualityIndex>,
 }
 
 #[derive(Debug)]
@@ -226,6 +268,14 @@ enum ResolvedEntry {
         document_id: u64,
         reference: DocumentTableEntry,
     },
+}
+
+#[derive(Clone, Debug)]
+enum CompiledExpression {
+    Equals(EqualityTerm),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>),
 }
 
 impl DocumentEngine {
@@ -256,12 +306,20 @@ impl DocumentEngine {
                     .join("recovery-g00000000000000000001.srt")
                     .exists()
                 {
-                    let store = Arc::new(CollectionStore::open(root, descriptor.clone(), config)?);
-                    engine
-                        .collections
-                        .write()
-                        .map_err(|_| EngineError::Poisoned)?
-                        .insert(descriptor.collection_id, store);
+                    match CollectionStore::open(root, descriptor.clone(), config) {
+                        Ok(store) => {
+                            engine
+                                .collections
+                                .write()
+                                .map_err(|_| EngineError::Poisoned)?
+                                .insert(descriptor.collection_id, Arc::new(store));
+                        }
+                        Err(EngineError::Equality(_)) => {
+                            // Keep the process available while the affected collection remains
+                            // fail-closed. A later request re-opens it and receives DATA_LOSS.
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             token = page.next_page_token;
@@ -356,6 +414,22 @@ impl DocumentEngine {
         self.collection(collection)?.status()
     }
 
+    /// Executes a bounded exact-match boolean query.
+    pub fn query(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.collection(collection)?
+            .query(expression, projection, limit)
+    }
+
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
         let descriptor = self.catalog.get(name).map_err(|error| match error {
             CatalogError::NotFound => EngineError::CollectionNotFound,
@@ -403,21 +477,30 @@ impl CollectionStore {
         let generation = generations.last().copied().unwrap_or(1);
         // A sealed output is committed only when the following recovery generation exists.
         // Therefore files bearing the current recovery generation are safely rebuildable orphans.
-        for kind in ["records", "primary", "documents"] {
+        for kind in ["records", "primary", "documents", "dictionary", "postings"] {
             let orphan = immutable_path(&directory, kind, generation);
             if orphan.exists() {
                 fs::remove_file(orphan)?;
             }
         }
         let mut sealed = Vec::new();
+        let has_equality_indexes = descriptor
+            .schema
+            .fields
+            .iter()
+            .any(|field| !field.key && field.index.is_some());
         for sealed_generation in 1..generation {
             let record_path = immutable_path(&directory, "records", sealed_generation);
             let primary_path = immutable_path(&directory, "primary", sealed_generation);
             let document_path = immutable_path(&directory, "documents", sealed_generation);
+            let dictionary_path = immutable_path(&directory, "dictionary", sealed_generation);
+            let posting_path = immutable_path(&directory, "postings", sealed_generation);
             let present = [
                 record_path.exists(),
                 primary_path.exists(),
                 document_path.exists(),
+                !has_equality_indexes || dictionary_path.exists(),
+                !has_equality_indexes || posting_path.exists(),
             ];
             if present.iter().any(|value| *value) && !present.iter().all(|value| *value) {
                 return Err(EngineError::Primary(PrimaryError::Corrupt(
@@ -429,6 +512,11 @@ impl CollectionStore {
                     primary: PrimaryIndex::open(&primary_path)?,
                     documents: DocumentTable::open(&document_path)?,
                     records: RecordSegment::open(&record_path)?,
+                    equality: if has_equality_indexes {
+                        Some(EqualityIndex::open(&dictionary_path, &posting_path)?)
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -456,6 +544,30 @@ impl CollectionStore {
             descriptor.schema.version,
             generation,
             config.primary_delta_bytes,
+        )?;
+        let mut equality = if has_equality_indexes {
+            Some(MutableEqualityDelta::create(
+                &directory.join(format!(
+                    "equality-delta-g{generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                collection_id,
+                descriptor.schema.version,
+                generation,
+                config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
+        let mut current_documents = MutableDocumentDelta::create(
+            &directory.join(format!(
+                "document-delta-g{generation:020}-r{}.srt",
+                Uuid::new_v4().simple()
+            )),
+            collection_id,
+            descriptor.schema.version,
+            generation,
+            (config.primary_delta_bytes / 4).max(64 * 1024),
         )?;
         let mut live_delta = 0_i64;
         log.replay(|frame| {
@@ -493,12 +605,32 @@ impl CollectionStore {
                     },
                 )
                 .map_err(|_| RecoveryError::Corrupt("primary recovery apply"))?;
+            let current = primary
+                .lookup(frame.key)
+                .map_err(|_| RecoveryError::Corrupt("primary recovery document lookup"))?
+                .ok_or(RecoveryError::Corrupt("primary recovery document missing"))?;
+            current_documents
+                .upsert(current)
+                .map_err(|_| RecoveryError::Corrupt("document delta recovery apply"))?;
+            if frame.operation == MutationOperation::Put
+                && let Some(delta) = equality.as_mut()
+            {
+                let terms = record_equality_terms(&descriptor, parse_record(frame.record)?)
+                    .map_err(|_| RecoveryError::Corrupt("equality recovery terms"))?;
+                delta
+                    .add_document(&terms, frame.document_id)
+                    .map_err(|_| RecoveryError::Corrupt("equality recovery apply"))?;
+            }
             if frame.operation == MutationOperation::Put {
                 live_delta = live_delta.saturating_add(1);
             }
             Ok(())
         })?;
         primary.flush()?;
+        current_documents.flush()?;
+        if let Some(delta) = &equality {
+            delta.flush()?;
+        }
         let maximum_document_id = sealed
             .iter()
             .map(|value| value.documents.maximum_document_id())
@@ -524,6 +656,8 @@ impl CollectionStore {
             state: RwLock::new(CollectionState {
                 log,
                 primary,
+                current_documents,
+                equality,
                 sealed,
             }),
             next_document_id: AtomicU64::new(maximum_document_id.saturating_add(1).max(1)),
@@ -570,7 +704,14 @@ impl CollectionStore {
                 "canonical document exceeds maximum bytes",
             ));
         }
-        self.ensure_capacity(&mut state, &prepared.key, record.len())?;
+        let equality_terms = record_equality_terms(&self.descriptor, parse_record(&record)?)?;
+        self.ensure_capacity(
+            &mut state,
+            &prepared.key,
+            record.len(),
+            &equality_terms,
+            document_id,
+        )?;
         let location = state.log.append(MutationFrame {
             operation: MutationOperation::Put,
             commit_sequence,
@@ -581,20 +722,26 @@ impl CollectionStore {
             record: &record,
         })?;
         let log_generation = state.log.generation();
-        state.primary.upsert(
-            &prepared.key,
+        let record_reference = PrimaryRecordRef {
+            file_generation: log_generation,
+            record_offset: location.record_offset,
+            record_length: location.record_length,
+            schema_version: metadata.schema_version,
+            document_version,
+            commit_sequence,
+            effective_expiration_utc_micros: effective_expiration,
+            tombstone: false,
+        };
+        state
+            .primary
+            .upsert(&prepared.key, document_id, record_reference)?;
+        state.current_documents.upsert(PrimaryEntry {
             document_id,
-            PrimaryRecordRef {
-                file_generation: log_generation,
-                record_offset: location.record_offset,
-                record_length: location.record_length,
-                schema_version: metadata.schema_version,
-                document_version,
-                commit_sequence,
-                effective_expiration_utc_micros: effective_expiration,
-                tombstone: false,
-            },
-        )?;
+            record: record_reference,
+        })?;
+        if let Some(delta) = state.equality.as_mut() {
+            delta.add_document(&equality_terms, document_id)?;
+        }
         self.visible_sequence
             .store(commit_sequence, Ordering::Release);
         let _ = state.log.flush_async();
@@ -608,6 +755,121 @@ impl CollectionStore {
 
     fn get(&self, key: &[u8], projection: &[String]) -> Result<Document, EngineError> {
         self.get_internal(key, projection, false)
+    }
+
+    fn query(
+        &self,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+    ) -> Result<QueryResult, EngineError> {
+        let compiled = compile_expression(&self.descriptor, expression)?;
+        let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let now = self.now_micros();
+        let visible = self.visible_sequence.load(Ordering::Acquire);
+        let durable = self.durable_sequence.load(Ordering::Acquire);
+        let mut explain = QueryExplain {
+            mapped_index_bytes: state
+                .sealed
+                .iter()
+                .filter_map(|sealed| sealed.equality.as_ref())
+                .map(EqualityIndex::mapped_bytes)
+                .fold(0_u64, |total, bytes| {
+                    total.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX))
+                })
+                .saturating_add(
+                    state
+                        .equality
+                        .as_ref()
+                        .map_or(0, MutableEqualityDelta::mapped_bytes)
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                ),
+            plan: "exact-postings -> boolean-set -> newest-primary-validation".to_owned(),
+            ..QueryExplain::default()
+        };
+        let mut candidates = BTreeSet::new();
+        for sealed in &state.sealed {
+            let Some(index) = sealed.equality.as_ref() else {
+                continue;
+            };
+            let universe = if expression_contains_not(&compiled) {
+                sealed_universe(sealed)?
+            } else {
+                BTreeSet::new()
+            };
+            candidates.extend(evaluate_immutable_expression(
+                &compiled,
+                index,
+                &universe,
+                &mut explain,
+            )?);
+            if candidates.len() > MAX_QUERY_CANDIDATES {
+                return Err(EngineError::ResourceExhausted);
+            }
+        }
+
+        if let Some(delta) = state.equality.as_ref() {
+            let mut mutable_universe = BTreeSet::new();
+            if expression_contains_not(&compiled) {
+                state.current_documents.for_each(|entry| {
+                    if primary_record_visible(entry.record, visible, now) {
+                        mutable_universe.insert(entry.document_id);
+                    }
+                    Ok(())
+                })?;
+                explain.mutable_records_scanned =
+                    u64::try_from(mutable_universe.len()).unwrap_or(u64::MAX);
+            }
+            candidates.extend(evaluate_mutable_expression(
+                &compiled,
+                delta,
+                &mutable_universe,
+            )?);
+        }
+        if candidates.len() > MAX_QUERY_CANDIDATES {
+            return Err(EngineError::ResourceExhausted);
+        }
+        explain.candidate_documents = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+
+        let mut documents = Vec::with_capacity(limit.min(candidates.len()));
+        for document_id in candidates {
+            if documents.len() == limit {
+                break;
+            }
+            let entry = if let Some(entry) = state.current_documents.lookup(document_id)? {
+                Some(ResolvedEntry::Mutable(entry))
+            } else {
+                state.resolve_document_id(document_id)?
+            };
+            let Some(entry) = entry else {
+                continue;
+            };
+            explain.validated_documents = explain.validated_documents.saturating_add(1);
+            let view = state.record(entry)?;
+            let metadata = view.metadata();
+            if !record_visible(metadata, visible, now)
+                || !evaluate_record_expression(&compiled, view)?
+            {
+                continue;
+            }
+            let json = record_json(&self.descriptor, view, projection)?;
+            documents.push(Document {
+                collection: self.descriptor.name.clone(),
+                json,
+                metadata: DocumentMetadata {
+                    document_id,
+                    document_version: metadata.document_version,
+                    commit_sequence: metadata.commit_sequence,
+                    effective_expiration_utc_micros: metadata.effective_expiration_utc_micros,
+                    visible_sequence: visible,
+                    durable_sequence: durable,
+                    replaced: false,
+                },
+            });
+        }
+        explain.returned_documents = u64::try_from(documents.len()).unwrap_or(u64::MAX);
+        Ok(QueryResult { documents, explain })
     }
 
     fn get_internal(
@@ -674,7 +936,13 @@ impl CollectionStore {
             tombstone: true,
         };
         let record = encode_record(metadata, &[])?;
-        self.ensure_capacity(&mut state, key, record.len())?;
+        self.ensure_capacity(
+            &mut state,
+            key,
+            record.len(),
+            &[],
+            existing_metadata.document_id,
+        )?;
         let location = state.log.append(MutationFrame {
             operation: MutationOperation::Delete,
             commit_sequence,
@@ -685,20 +953,23 @@ impl CollectionStore {
             record: &record,
         })?;
         let log_generation = state.log.generation();
-        state.primary.upsert(
-            key,
-            existing_metadata.document_id,
-            PrimaryRecordRef {
-                file_generation: log_generation,
-                record_offset: location.record_offset,
-                record_length: location.record_length,
-                schema_version: metadata.schema_version,
-                document_version,
-                commit_sequence,
-                effective_expiration_utc_micros: None,
-                tombstone: true,
-            },
-        )?;
+        let record_reference = PrimaryRecordRef {
+            file_generation: log_generation,
+            record_offset: location.record_offset,
+            record_length: location.record_length,
+            schema_version: metadata.schema_version,
+            document_version,
+            commit_sequence,
+            effective_expiration_utc_micros: None,
+            tombstone: true,
+        };
+        state
+            .primary
+            .upsert(key, existing_metadata.document_id, record_reference)?;
+        state.current_documents.upsert(PrimaryEntry {
+            document_id: existing_metadata.document_id,
+            record: record_reference,
+        })?;
         self.visible_sequence
             .store(commit_sequence, Ordering::Release);
         let _ = state.log.flush_async();
@@ -727,7 +998,16 @@ impl CollectionStore {
                     PrimaryError::Storage(_) => "primary flush storage",
                     PrimaryError::Corrupt(_) => "primary flush corruption",
                 })
-            })
+            })?;
+            state
+                .current_documents
+                .flush()
+                .map_err(|_| RecoveryError::Corrupt("document delta flush"))?;
+            state
+                .equality
+                .as_ref()
+                .map_or(Ok(()), MutableEqualityDelta::flush)
+                .map_err(|_| RecoveryError::Corrupt("equality flush"))
         }) {
             *self
                 .degraded_reason
@@ -747,12 +1027,28 @@ impl CollectionStore {
         state: &mut CollectionState,
         key: &[u8],
         record_length: usize,
+        equality_terms: &[EqualityTerm],
+        document_id: u64,
     ) -> Result<(), EngineError> {
-        if state.log.can_append(key.len(), record_length) && state.primary.can_upsert(key).is_ok() {
+        if state.log.can_append(key.len(), record_length)
+            && state.primary.can_upsert(key).is_ok()
+            && state.current_documents.can_upsert(document_id).is_ok()
+            && state
+                .equality
+                .as_ref()
+                .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+        {
             return Ok(());
         }
         self.seal(state)?;
-        if state.log.can_append(key.len(), record_length) && state.primary.can_upsert(key).is_ok() {
+        if state.log.can_append(key.len(), record_length)
+            && state.primary.can_upsert(key).is_ok()
+            && state.current_documents.can_upsert(document_id).is_ok()
+            && state
+                .equality
+                .as_ref()
+                .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+        {
             Ok(())
         } else {
             Err(EngineError::ResourceExhausted)
@@ -769,6 +1065,10 @@ impl CollectionStore {
         }
         state.log.flush()?;
         state.primary.flush()?;
+        state.current_documents.flush()?;
+        if let Some(delta) = &state.equality {
+            delta.flush()?;
+        }
         let generation = state.log.generation();
         let summary = state.log.replay(|_| Ok(()))?;
         if summary.frame_count == 0 {
@@ -793,7 +1093,21 @@ impl CollectionStore {
         let record_path = immutable_path(&self.directory, "records", generation);
         let primary_path = immutable_path(&self.directory, "primary", generation);
         let document_path = immutable_path(&self.directory, "documents", generation);
-        for path in [&record_path, &primary_path, &document_path] {
+        let dictionary_path = immutable_path(&self.directory, "dictionary", generation);
+        let posting_path = immutable_path(&self.directory, "postings", generation);
+        let has_equality_indexes = self
+            .descriptor
+            .schema
+            .fields
+            .iter()
+            .any(|field| !field.key && field.index.is_some());
+        for path in [
+            &record_path,
+            &primary_path,
+            &document_path,
+            &dictionary_path,
+            &posting_path,
+        ] {
             if path.exists() {
                 fs::remove_file(path)?;
             }
@@ -819,6 +1133,7 @@ impl CollectionStore {
             maximum_document_id,
         )?;
         let mut build_failed = false;
+        let mut equality = has_equality_indexes.then(EqualityBuilder::default);
         state.log.replay(|frame| {
             let location = match records.append(frame.record) {
                 Ok(value) => value,
@@ -844,6 +1159,18 @@ impl CollectionStore {
                         document_version: metadata.document_version,
                     })
                     .map_err(|_| RecoveryError::Corrupt("document table seal build"))?;
+                if !metadata.tombstone {
+                    let view = parse_record(frame.record)?;
+                    if let Some(builder) = equality.as_mut() {
+                        add_record_equality_terms(
+                            &self.descriptor,
+                            view,
+                            frame.document_id,
+                            builder,
+                        )
+                        .map_err(|_| RecoveryError::Corrupt("equality seal build"))?;
+                    }
+                }
             }
             Ok(())
         })?;
@@ -871,6 +1198,19 @@ impl CollectionStore {
             primary.insert(key, entry.document_id, entry.record.tombstone)
         })?;
         let (_, primary) = primary.publish()?;
+        let equality = equality
+            .map(|builder| {
+                builder
+                    .publish(
+                        &dictionary_path,
+                        &posting_path,
+                        *self.descriptor.collection_id.as_bytes(),
+                        self.descriptor.schema.version,
+                        generation,
+                    )
+                    .map(|(_, index)| index)
+            })
+            .transpose()?;
         let documents = DocumentTable::open(&document_path)?;
         let records = RecordSegment::open(&record_path)?;
 
@@ -894,13 +1234,40 @@ impl CollectionStore {
             next_generation,
             self.config.primary_delta_bytes,
         )?;
+        let next_documents = MutableDocumentDelta::create(
+            &self.directory.join(format!(
+                "document-delta-g{next_generation:020}-r{}.srt",
+                Uuid::new_v4().simple()
+            )),
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_generation,
+            (self.config.primary_delta_bytes / 4).max(64 * 1024),
+        )?;
+        let next_equality = if has_equality_indexes {
+            Some(MutableEqualityDelta::create(
+                &self.directory.join(format!(
+                    "equality-delta-g{next_generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                next_generation,
+                self.config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
         state.sealed.push(SealedGeneration {
             primary,
             documents,
             records,
+            equality,
         });
         state.log = next_log;
         state.primary = next_delta;
+        state.current_documents = next_documents;
+        state.equality = next_equality;
         self.durable_sequence
             .store(maximum_sequence, Ordering::Release);
         Ok(())
@@ -980,6 +1347,19 @@ impl CollectionState {
 
     fn metadata(&self, entry: ResolvedEntry) -> Result<RecordMetadata, EngineError> {
         Ok(self.record(entry)?.metadata())
+    }
+
+    fn resolve_document_id(&self, document_id: u64) -> Result<Option<ResolvedEntry>, EngineError> {
+        for (sealed_index, sealed) in self.sealed.iter().enumerate().rev() {
+            if let Some(reference) = sealed.documents.get(document_id)? {
+                return Ok(Some(ResolvedEntry::Sealed {
+                    sealed_index,
+                    document_id,
+                    reference,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn record(&self, entry: ResolvedEntry) -> Result<RecordView<'_>, EngineError> {
@@ -1125,18 +1505,413 @@ fn mapped_bytes(state: &CollectionState) -> u64 {
     let mutable = state
         .log
         .mapped_bytes()
-        .saturating_add(state.primary.mapped_bytes());
+        .saturating_add(state.primary.mapped_bytes())
+        .saturating_add(state.current_documents.mapped_bytes())
+        .saturating_add(
+            state
+                .equality
+                .as_ref()
+                .map_or(0, MutableEqualityDelta::mapped_bytes),
+        );
     let sealed = state.sealed.iter().fold(0_usize, |total, value| {
         total
             .saturating_add(value.primary.mapped_bytes())
             .saturating_add(value.documents.mapped_bytes())
             .saturating_add(value.records.mapped_bytes())
+            .saturating_add(
+                value
+                    .equality
+                    .as_ref()
+                    .map_or(0, EqualityIndex::mapped_bytes),
+            )
     });
     u64::try_from(mutable.saturating_add(sealed)).unwrap_or(u64::MAX)
 }
 
+fn add_record_equality_terms(
+    descriptor: &CollectionDescriptor,
+    record: RecordView<'_>,
+    document_id: u64,
+    builder: &mut EqualityBuilder,
+) -> Result<(), EngineError> {
+    for term in record_equality_terms(descriptor, record)? {
+        builder.add(term, document_id)?;
+    }
+    Ok(())
+}
+
+fn record_equality_terms(
+    descriptor: &CollectionDescriptor,
+    record: RecordView<'_>,
+) -> Result<Vec<EqualityTerm>, EngineError> {
+    let mut terms = Vec::new();
+    for field in descriptor
+        .schema
+        .fields
+        .iter()
+        .filter(|field| !field.key && field.index.is_some())
+    {
+        let value = record
+            .field(field.field_id)?
+            .ok_or(EngineError::Schema("stored indexed field missing"))?
+            .decode()?;
+        terms.extend(equality_terms(
+            field.field_id,
+            record_type(field.value_type),
+            value,
+        ));
+    }
+    terms.sort();
+    terms.dedup();
+    Ok(terms)
+}
+
+fn equality_terms(
+    field_id: u16,
+    value_type: RecordValueType,
+    value: RecordValue,
+) -> Vec<EqualityTerm> {
+    let scalar = |bytes: Vec<u8>| EqualityTerm {
+        field_id,
+        value_type: value_type as u8,
+        is_null: false,
+        value: bytes,
+    };
+    let terms = match value {
+        RecordValue::Null => vec![EqualityTerm {
+            field_id,
+            value_type: value_type as u8,
+            is_null: true,
+            value: Vec::new(),
+        }],
+        RecordValue::String(value) => vec![scalar(value.into_bytes())],
+        RecordValue::Int64(value) | RecordValue::Timestamp(value) => {
+            vec![scalar(value.to_le_bytes().to_vec())]
+        }
+        RecordValue::Float64(value) => {
+            vec![scalar(canonical_float_bits(value).to_le_bytes().to_vec())]
+        }
+        RecordValue::Decimal(value) => vec![scalar(value.to_le_bytes().to_vec())],
+        RecordValue::Date(value) => vec![scalar(value.to_le_bytes().to_vec())],
+        RecordValue::Boolean(value) => vec![scalar(vec![u8::from(value)])],
+        RecordValue::Bytes(value) => vec![scalar(value)],
+        RecordValue::StringArray(values) => values
+            .into_iter()
+            .map(|value| scalar(value.into_bytes()))
+            .collect(),
+        RecordValue::Int64Array(values) | RecordValue::TimestampArray(values) => values
+            .into_iter()
+            .map(|value| scalar(value.to_le_bytes().to_vec()))
+            .collect(),
+        RecordValue::Float64Array(values) => values
+            .into_iter()
+            .map(|value| scalar(canonical_float_bits(value).to_le_bytes().to_vec()))
+            .collect(),
+        RecordValue::DecimalArray(values) => values
+            .into_iter()
+            .map(|value| scalar(value.to_le_bytes().to_vec()))
+            .collect(),
+        RecordValue::DateArray(values) => values
+            .into_iter()
+            .map(|value| scalar(value.to_le_bytes().to_vec()))
+            .collect(),
+        RecordValue::BooleanArray(values) => values
+            .into_iter()
+            .map(|value| scalar(vec![u8::from(value)]))
+            .collect(),
+        RecordValue::BytesArray(values) => values.into_iter().map(scalar).collect(),
+    };
+    terms
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn canonical_float_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
+}
+
 fn align8(value: usize) -> Option<usize> {
     value.checked_add(7).map(|candidate| candidate & !7)
+}
+
+fn compile_expression(
+    descriptor: &CollectionDescriptor,
+    expression: &Expression,
+) -> Result<CompiledExpression, EngineError> {
+    Ok(match expression {
+        Expression::Equals { field, value } => {
+            let schema_field = descriptor
+                .schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == *field)
+                .ok_or(EngineError::Schema("query field not found"))?;
+            if schema_field.key || schema_field.index.is_none() {
+                return Err(EngineError::Schema("query field is not equality indexed"));
+            }
+            let record_value = query_record_value(schema_field, value)?;
+            let mut terms = equality_terms(
+                schema_field.field_id,
+                record_type(schema_field.value_type),
+                record_value,
+            );
+            let term = terms
+                .pop()
+                .ok_or(EngineError::Schema("query equality value missing"))?;
+            CompiledExpression::Equals(term)
+        }
+        Expression::And(children) => CompiledExpression::And(
+            children
+                .iter()
+                .map(|child| compile_expression(descriptor, child))
+                .collect::<Result<_, _>>()?,
+        ),
+        Expression::Or(children) => CompiledExpression::Or(
+            children
+                .iter()
+                .map(|child| compile_expression(descriptor, child))
+                .collect::<Result<_, _>>()?,
+        ),
+        Expression::Not(child) => {
+            CompiledExpression::Not(Box::new(compile_expression(descriptor, child)?))
+        }
+    })
+}
+
+fn query_record_value(
+    field: &NormalizedField,
+    value: &QueryValue,
+) -> Result<RecordValue, EngineError> {
+    if matches!(value, QueryValue::Null) {
+        return Ok(RecordValue::Null);
+    }
+    let mismatch = || EngineError::TypeMismatch(field.name.clone());
+    Ok(match (field.value_type, value) {
+        (ValueType::String, QueryValue::String(value)) => {
+            ensure_scalar_length(value.len())?;
+            RecordValue::String(value.clone())
+        }
+        (ValueType::Int64, QueryValue::Int64(value)) => RecordValue::Int64(*value),
+        (ValueType::Float64, QueryValue::Float64(value)) => RecordValue::Float64(*value),
+        (ValueType::Decimal, QueryValue::Decimal(value)) => RecordValue::Decimal(parse_decimal(
+            value,
+            field.precision.ok_or_else(mismatch)?,
+            field.scale.ok_or_else(mismatch)?,
+        )?),
+        (ValueType::Date, QueryValue::Date(value)) => RecordValue::Date(parse_date(value)?),
+        (ValueType::Timestamp, QueryValue::Timestamp(value)) => {
+            RecordValue::Timestamp(parse_timestamp(value)?)
+        }
+        (ValueType::Boolean, QueryValue::Boolean(value)) => RecordValue::Boolean(*value),
+        (ValueType::Bytes, QueryValue::Bytes(value)) => {
+            ensure_scalar_length(value.len())?;
+            RecordValue::Bytes(value.clone())
+        }
+        _ => return Err(mismatch()),
+    })
+}
+
+fn expression_contains_not(expression: &CompiledExpression) -> bool {
+    match expression {
+        CompiledExpression::Equals(_) => false,
+        CompiledExpression::And(children) | CompiledExpression::Or(children) => {
+            children.iter().any(expression_contains_not)
+        }
+        CompiledExpression::Not(_) => true,
+    }
+}
+
+fn sealed_universe(sealed: &SealedGeneration) -> Result<BTreeSet<u64>, EngineError> {
+    let mut universe = BTreeSet::new();
+    for document_id in
+        sealed.documents.minimum_document_id()..=sealed.documents.maximum_document_id()
+    {
+        if sealed
+            .documents
+            .get(document_id)?
+            .is_some_and(|entry| entry.flags & 2 == 0)
+        {
+            universe.insert(document_id);
+        }
+    }
+    Ok(universe)
+}
+
+fn evaluate_immutable_expression(
+    expression: &CompiledExpression,
+    index: &EqualityIndex,
+    universe: &BTreeSet<u64>,
+    explain: &mut QueryExplain,
+) -> Result<BTreeSet<u64>, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => {
+            explain.immutable_posting_lookups = explain.immutable_posting_lookups.saturating_add(1);
+            index
+                .lookup(term)?
+                .map_or_else(BTreeSet::new, |(_, ids)| ids.into_iter().collect())
+        }
+        CompiledExpression::And(children) => {
+            let mut ordered = children
+                .iter()
+                .map(|child| {
+                    immutable_cardinality_estimate(child, index, universe.len())
+                        .map(|estimate| (estimate, child))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
+            let mut ordered = ordered.into_iter();
+            let mut result = ordered
+                .next()
+                .map(|(_, child)| evaluate_immutable_expression(child, index, universe, explain))
+                .transpose()?
+                .unwrap_or_default();
+            for (_, child) in ordered {
+                if result.is_empty() {
+                    break;
+                }
+                let set = evaluate_immutable_expression(child, index, universe, explain)?;
+                result.retain(|document_id| set.contains(document_id));
+            }
+            result
+        }
+        CompiledExpression::Or(children) => {
+            let mut result = BTreeSet::new();
+            for child in children {
+                result.extend(evaluate_immutable_expression(
+                    child, index, universe, explain,
+                )?);
+            }
+            result
+        }
+        CompiledExpression::Not(child) => {
+            let excluded = evaluate_immutable_expression(child, index, universe, explain)?;
+            universe.difference(&excluded).copied().collect()
+        }
+    })
+}
+
+fn immutable_cardinality_estimate(
+    expression: &CompiledExpression,
+    index: &EqualityIndex,
+    universe: usize,
+) -> Result<u64, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => index.cardinality(term)?,
+        CompiledExpression::And(children) => {
+            let mut estimate = u64::MAX;
+            for child in children {
+                estimate = estimate.min(immutable_cardinality_estimate(child, index, universe)?);
+            }
+            estimate
+        }
+        CompiledExpression::Or(children) => {
+            let mut estimate = 0_u64;
+            for child in children {
+                estimate = estimate
+                    .saturating_add(immutable_cardinality_estimate(child, index, universe)?);
+            }
+            estimate.min(u64::try_from(universe).unwrap_or(u64::MAX))
+        }
+        CompiledExpression::Not(child) => {
+            u64::try_from(universe).unwrap_or(u64::MAX).saturating_sub(
+                immutable_cardinality_estimate(child, index, universe)?
+                    .min(u64::try_from(universe).unwrap_or(u64::MAX)),
+            )
+        }
+    })
+}
+
+fn evaluate_mutable_expression(
+    expression: &CompiledExpression,
+    index: &MutableEqualityDelta,
+    universe: &BTreeSet<u64>,
+) -> Result<BTreeSet<u64>, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => index.lookup(term)?.into_iter().collect(),
+        CompiledExpression::And(children) => {
+            let mut sets = children
+                .iter()
+                .map(|child| evaluate_mutable_expression(child, index, universe))
+                .collect::<Result<Vec<_>, _>>()?;
+            sets.sort_unstable_by_key(BTreeSet::len);
+            let mut sets = sets.into_iter();
+            let mut result = sets.next().unwrap_or_default();
+            for set in sets {
+                result.retain(|document_id| set.contains(document_id));
+            }
+            result
+        }
+        CompiledExpression::Or(children) => {
+            let mut result = BTreeSet::new();
+            for child in children {
+                result.extend(evaluate_mutable_expression(child, index, universe)?);
+            }
+            result
+        }
+        CompiledExpression::Not(child) => {
+            let excluded = evaluate_mutable_expression(child, index, universe)?;
+            universe.difference(&excluded).copied().collect()
+        }
+    })
+}
+
+fn evaluate_record_expression(
+    expression: &CompiledExpression,
+    record: RecordView<'_>,
+) -> Result<bool, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => {
+            let Some(field) = record.field(term.field_id)? else {
+                return Ok(false);
+            };
+            equality_terms(term.field_id, field.value_type, field.decode()?)
+                .iter()
+                .any(|candidate| candidate == term)
+        }
+        CompiledExpression::And(children) => {
+            let mut matches = true;
+            for child in children {
+                if !evaluate_record_expression(child, record)? {
+                    matches = false;
+                    break;
+                }
+            }
+            matches
+        }
+        CompiledExpression::Or(children) => {
+            let mut matches = false;
+            for child in children {
+                if evaluate_record_expression(child, record)? {
+                    matches = true;
+                    break;
+                }
+            }
+            matches
+        }
+        CompiledExpression::Not(child) => !evaluate_record_expression(child, record)?,
+    })
+}
+
+fn record_visible(metadata: RecordMetadata, visible: u64, now: i64) -> bool {
+    !metadata.tombstone
+        && metadata.commit_sequence <= visible
+        && metadata
+            .effective_expiration_utc_micros
+            .is_none_or(|expiration| now < expiration)
+}
+
+fn primary_record_visible(record: PrimaryRecordRef, visible: u64, now: i64) -> bool {
+    !record.tombstone
+        && record.commit_sequence <= visible
+        && record
+            .effective_expiration_utc_micros
+            .is_none_or(|expiration| now < expiration)
 }
 
 fn prepare_json(
@@ -1798,6 +2573,44 @@ mod tests {
                 if index == 0 { 2 } else { 1 }
             );
         }
+        let original_tag = "x".repeat(256);
+        let original = engine
+            .query(
+                "Documents",
+                &Expression::Equals {
+                    field: "tags".to_owned(),
+                    value: QueryValue::String(original_tag),
+                },
+                &[],
+                1_000,
+            )
+            .expect("query sealed posting with stale validation");
+        assert_eq!(original.documents.len(), 179);
+        assert!(original.explain.immutable_posting_lookups > 0);
+        let updated = engine
+            .query(
+                "Documents",
+                &Expression::And(vec![
+                    Expression::Equals {
+                        field: "tags".to_owned(),
+                        value: QueryValue::String("updated".to_owned()),
+                    },
+                    Expression::Not(Box::new(Expression::Equals {
+                        field: "tags".to_owned(),
+                        value: QueryValue::String("missing".to_owned()),
+                    })),
+                ]),
+                &[],
+                100,
+            )
+            .expect("query mutable delta and boolean");
+        assert_eq!(updated.documents.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&updated.documents[0].json)
+                .expect("json")
+                .get("id"),
+            Some(&Value::String("record-0000".to_owned()))
+        );
         let inserted = engine
             .put_json(
                 "Documents",

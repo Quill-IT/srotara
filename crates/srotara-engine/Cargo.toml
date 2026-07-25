@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 srotara-catalog.workspace = true
 srotara-index.workspace = true
+srotara-query.workspace = true
 srotara-storage.workspace = true
 base64.workspace = true
 chrono.workspace = true

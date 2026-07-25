@@ -1,0 +1,30 @@
+{
+  "benchmark": "srotara-phase3-equality-query-load-v1",
+  "generated_at_epoch_seconds": 1785018739,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 191 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "python": "3.12.13"
+  },
+  "records": 1000000,
+  "indexed_fields": 5,
+  "ingest_documents_per_second": 5458.872851931091,
+  "randomized_oracle_operations": 10000000,
+  "server_queries": 10001,
+  "oracle_operations_per_second": 310829.29255345697,
+  "query_latency_microseconds": {
+    "p50": 803,
+    "p95": 1991,
+    "p99": 2341,
+    "p999": 3292
+  },
+  "rss_bytes": {
+    "before": 6418432,
+    "after_ingest": 516272128,
+    "after_queries": 501116928
+  },
+  "restart_milliseconds": 1000.0,
+  "item_errors": 0
+}

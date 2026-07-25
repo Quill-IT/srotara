@@ -52,7 +52,8 @@ impl ImmutableFileBuilder {
         let capacity = unaligned
             .checked_add(ALIGNMENT - 1)
             .map(|value| value & !(ALIGNMENT - 1))
-            .ok_or(StorageError::InvalidRange)?;
+            .ok_or(StorageError::InvalidRange)?
+            .max(COMMON_HEADER_LEN + 64);
         let mapping = MutableMappedFile::create(
             &temporary,
             kind,
