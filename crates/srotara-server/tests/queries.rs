@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use serde_json::Value;
 use srotara_api::v1 as api;
+use srotara_api::v1::collection_service_client::CollectionServiceClient;
 use srotara_api::v1::document_service_client::DocumentServiceClient;
 use srotara_api::v1::query_service_client::QueryServiceClient;
 use srotara_catalog as catalog;
@@ -27,7 +28,11 @@ fn definition() -> catalog::CollectionDefinition {
     catalog::CollectionDefinition {
         name: "Searchable".to_owned(),
         schema_version: 1,
-        expiration: catalog::ExpirationPolicy::default(),
+        expiration: catalog::ExpirationPolicy {
+            default_ttl_seconds: None,
+            max_ttl_seconds: Some(3_600),
+            document_override: catalog::DocumentOverride::Any,
+        },
         fields: vec![
             F {
                 name: "id".to_owned(),
@@ -41,8 +46,40 @@ fn definition() -> catalog::CollectionDefinition {
             },
             indexed("category", T::String, C::Scalar, IndexType::String, false),
             indexed("score", T::Int64, C::Scalar, IndexType::Numeric, false),
+            indexed("scores", T::Int64, C::Array, IndexType::Numeric, false),
+            indexed("ratio", T::Float64, C::Scalar, IndexType::Numeric, false),
+            F {
+                name: "amount".to_owned(),
+                value_type: T::Decimal,
+                cardinality: C::Scalar,
+                key: false,
+                index: Some(IndexDefinition {
+                    index_type: IndexType::Numeric,
+                }),
+                nullable: Some(false),
+                precision: Some(18),
+                scale: Some(2),
+            },
+            indexed("event_date", T::Date, C::Scalar, IndexType::Date, false),
+            indexed(
+                "created",
+                T::Timestamp,
+                C::Scalar,
+                IndexType::Timestamp,
+                false,
+            ),
             indexed("tags", T::String, C::Array, IndexType::String, false),
             indexed("optional", T::String, C::Scalar, IndexType::String, true),
+            F {
+                name: "payload".to_owned(),
+                value_type: T::String,
+                cardinality: C::Scalar,
+                key: false,
+                index: None,
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
         ],
     }
 }
@@ -78,13 +115,53 @@ fn not(child: api::QueryExpression) -> api::QueryExpression {
     }
 }
 
+fn range(
+    field: &str,
+    lower: Option<(api::field_value::Kind, bool)>,
+    upper: Option<(api::field_value::Kind, bool)>,
+) -> api::QueryExpression {
+    let bound = |(kind, inclusive)| api::QueryBound {
+        value: Some(api::FieldValue { kind: Some(kind) }),
+        inclusive,
+    };
+    api::QueryExpression {
+        node: Some(api::query_expression::Node::Range(api::RangePredicate {
+            field: field.to_owned(),
+            lower: lower.map(bound),
+            upper: upper.map(bound),
+        })),
+    }
+}
+
+fn residual(
+    field: &str,
+    operator: api::ComparisonOperator,
+    kind: api::field_value::Kind,
+) -> api::QueryExpression {
+    api::QueryExpression {
+        node: Some(api::query_expression::Node::Residual(
+            api::ResidualPredicate {
+                field: field.to_owned(),
+                operator: operator as i32,
+                value: Some(api::FieldValue { kind: Some(kind) }),
+            },
+        )),
+    }
+}
+
 fn document(index: usize, category: &str, tags: &[&str], optional: Option<&str>) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "id": format!("record-{index:04}"),
         "category": category,
         "score": i64::try_from(index % 10).expect("small score"),
+        "scores": [i64::try_from(index % 10).expect("small score"), 100],
+        "ratio": (index as f64) - 150.0,
+        "amount": format!("{}.{:02}", index / 100, index % 100),
+        "event_date": format!("2025-01-{:02}", (index % 28) + 1),
+        "created": format!("2025-01-01T00:{:02}:00Z", index % 60),
         "tags": tags,
         "optional": optional,
+        "payload": if index % 4 == 0 { "accepted" } else { "rejected" },
     }))
     .expect("JSON")
 }
@@ -102,6 +179,7 @@ async fn execute(
             fields: vec!["category".to_owned()],
             limit: 1_000,
             explain: true,
+            cursor: String::new(),
         })
         .await
         .expect("query")
@@ -187,7 +265,7 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
         .expect("delete");
     server.shutdown().await.expect("shutdown");
 
-    let server = TestServer::start(options).await.expect("restart");
+    let server = TestServer::start(options.clone()).await.expect("restart");
     let mut queries = QueryServiceClient::connect(server.endpoint())
         .await
         .expect("queries");
@@ -232,13 +310,320 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
 
 #[tokio::test]
 #[allow(deprecated)]
-async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
+async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup() {
     let data = tempdir().expect("persistent data");
     let options = TestServerOptions {
         data_dir: Some(data.path().to_path_buf()),
         collections: vec![definition()],
         recovery_log_bytes: 64 * 1024,
         primary_delta_bytes: 64 * 1024,
+        ..TestServerOptions::default()
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
+    let mut documents = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("documents");
+    for index in 0..300 {
+        documents
+            .put_document(api::PutDocumentRequest {
+                collection: "Searchable".to_owned(),
+                document: Some(api::DocumentInput {
+                    representation: Some(api::document_input::Representation::Json(document(
+                        index,
+                        "range",
+                        &["range"],
+                        None,
+                    ))),
+                }),
+                expiration: None,
+            })
+            .await
+            .expect("put");
+    }
+    documents
+        .delete_document(api::DeleteDocumentRequest {
+            collection: "Searchable".to_owned(),
+            key: Some(api::PrimaryKey {
+                value: Some(api::primary_key::Value::StringValue(
+                    "record-0002".to_owned(),
+                )),
+            }),
+        })
+        .await
+        .expect("delete");
+    server.shutdown().await.expect("shutdown");
+
+    let server = TestServer::start(options.clone()).await.expect("restart");
+    let mut queries = QueryServiceClient::connect(server.endpoint())
+        .await
+        .expect("queries");
+    let score_range = range(
+        "score",
+        Some((api::field_value::Kind::Int64Value(3), true)),
+        Some((api::field_value::Kind::Int64Value(7), true)),
+    );
+    assert_eq!(
+        execute(&mut queries, score_range.clone())
+            .await
+            .documents
+            .len(),
+        150
+    );
+    let array_any = range(
+        "scores",
+        Some((api::field_value::Kind::Int64Value(100), true)),
+        Some((api::field_value::Kind::Int64Value(100), true)),
+    );
+    assert_eq!(execute(&mut queries, array_any).await.documents.len(), 299);
+    let float_boundary = range(
+        "ratio",
+        Some((api::field_value::Kind::Float64Value(-1.0), true)),
+        Some((api::field_value::Kind::Float64Value(1.0), true)),
+    );
+    assert_eq!(
+        execute(&mut queries, float_boundary).await.documents.len(),
+        3
+    );
+    let lower_only = range(
+        "ratio",
+        Some((api::field_value::Kind::Float64Value(149.0), true)),
+        None,
+    );
+    assert_eq!(execute(&mut queries, lower_only).await.documents.len(), 1);
+    let nan = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(range(
+                "ratio",
+                Some((api::field_value::Kind::Float64Value(f64::NAN), true)),
+                None,
+            )),
+            fields: Vec::new(),
+            limit: 10,
+            explain: false,
+            cursor: String::new(),
+        })
+        .await
+        .expect_err("indexed NaN");
+    assert_eq!(nan.code(), tonic::Code::InvalidArgument);
+    let decimal_boundary = range(
+        "amount",
+        Some((
+            api::field_value::Kind::DecimalValue("1.00".to_owned()),
+            true,
+        )),
+        Some((
+            api::field_value::Kind::DecimalValue("1.09".to_owned()),
+            true,
+        )),
+    );
+    assert_eq!(
+        execute(&mut queries, decimal_boundary)
+            .await
+            .documents
+            .len(),
+        10
+    );
+    let date_boundary = range(
+        "event_date",
+        Some((
+            api::field_value::Kind::DateValue("2025-01-10".to_owned()),
+            true,
+        )),
+        Some((
+            api::field_value::Kind::DateValue("2025-01-10".to_owned()),
+            true,
+        )),
+    );
+    assert_eq!(
+        execute(&mut queries, date_boundary).await.documents.len(),
+        11
+    );
+    let timestamp_exclusive = range(
+        "created",
+        Some((
+            api::field_value::Kind::TimestampValue("2025-01-01T00:10:00Z".to_owned()),
+            false,
+        )),
+        Some((
+            api::field_value::Kind::TimestampValue("2025-01-01T00:12:00Z".to_owned()),
+            false,
+        )),
+    );
+    assert_eq!(
+        execute(&mut queries, timestamp_exclusive)
+            .await
+            .documents
+            .len(),
+        5
+    );
+    let filtered = and(vec![
+        score_range,
+        residual(
+            "payload",
+            api::ComparisonOperator::Eq,
+            api::field_value::Kind::StringValue("accepted".to_owned()),
+        ),
+    ]);
+    assert_eq!(execute(&mut queries, filtered).await.documents.len(), 30);
+    let unanchored = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(residual(
+                "payload",
+                api::ComparisonOperator::Eq,
+                api::field_value::Kind::StringValue("accepted".to_owned()),
+            )),
+            fields: Vec::new(),
+            limit: 10,
+            explain: false,
+            cursor: String::new(),
+        })
+        .await
+        .expect_err("unanchored residual");
+    assert_eq!(unanchored.code(), tonic::Code::InvalidArgument);
+
+    let every_score = range(
+        "score",
+        Some((api::field_value::Kind::Int64Value(0), true)),
+        Some((api::field_value::Kind::Int64Value(9), true)),
+    );
+    let mut cursor = String::new();
+    let mut paged_ids = BTreeSet::new();
+    loop {
+        let response = queries
+            .execute_query(api::ExecuteQueryRequest {
+                collection: "Searchable".to_owned(),
+                query: Vec::new(),
+                expression: Some(every_score.clone()),
+                fields: Vec::new(),
+                limit: 17,
+                explain: false,
+                cursor: cursor.clone(),
+            })
+            .await
+            .expect("page")
+            .into_inner();
+        paged_ids.extend(ids(&response));
+        cursor = response.next_cursor;
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(paged_ids.len(), 299);
+
+    let first = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(every_score.clone()),
+            fields: Vec::new(),
+            limit: 2,
+            explain: false,
+            cursor: String::new(),
+        })
+        .await
+        .expect("first page")
+        .into_inner();
+    let mut tampered = first.next_cursor.clone().into_bytes();
+    tampered[10] ^= 1;
+    let tampered = String::from_utf8(tampered).expect("ASCII cursor");
+    let error = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(every_score),
+            fields: Vec::new(),
+            limit: 2,
+            explain: false,
+            cursor: tampered,
+        })
+        .await
+        .expect_err("tampered cursor");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let cross_query = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(range(
+                "score",
+                Some((api::field_value::Kind::Int64Value(0), true)),
+                Some((api::field_value::Kind::Int64Value(8), true)),
+            )),
+            fields: Vec::new(),
+            limit: 2,
+            explain: false,
+            cursor: first.next_cursor,
+        })
+        .await
+        .expect_err("cross-query cursor");
+    assert_eq!(cross_query.code(), tonic::Code::InvalidArgument);
+
+    documents = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("documents");
+    documents
+        .put_document(api::PutDocumentRequest {
+            collection: "Searchable".to_owned(),
+            document: Some(api::DocumentInput {
+                representation: Some(api::document_input::Representation::Json(document(
+                    9_999,
+                    "ttl",
+                    &["ttl"],
+                    None,
+                ))),
+            }),
+            expiration: Some(api::DocumentExpiration {
+                expiration: Some(api::document_expiration::Expiration::TtlSeconds(1)),
+            }),
+        })
+        .await
+        .expect("TTL put");
+    server.shutdown().await.expect("TTL restart shutdown");
+    let server = TestServer::start(options).await.expect("TTL restart");
+    documents = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("documents after TTL restart");
+    tokio::time::sleep(std::time::Duration::from_millis(2_300)).await;
+    let expired = documents
+        .get_document(api::GetDocumentRequest {
+            collection: "Searchable".to_owned(),
+            key: Some(api::PrimaryKey {
+                value: Some(api::primary_key::Value::StringValue(
+                    "record-9999".to_owned(),
+                )),
+            }),
+            fields: Vec::new(),
+            include_metadata: true,
+        })
+        .await
+        .expect_err("expired document is logically absent");
+    assert_eq!(expired.code(), tonic::Code::NotFound);
+    let mut collections = CollectionServiceClient::connect(server.endpoint())
+        .await
+        .expect("collections");
+    let status = collections
+        .get_collection_status(api::GetCollectionStatusRequest {
+            name: "Searchable".to_owned(),
+        })
+        .await
+        .expect("status")
+        .into_inner();
+    assert!(status.expired_documents_cleaned >= 1);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
+        collections: vec![definition()],
+        recovery_log_bytes: 64 * 1024,
+        primary_delta_bytes: 256 * 1024,
         ..TestServerOptions::default()
     };
     let server = TestServer::start(options.clone()).await.expect("start");
@@ -309,9 +694,98 @@ async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
             fields: Vec::new(),
             limit: 100,
             explain: false,
+            cursor: String::new(),
         })
         .await
         .expect_err("quarantined collection");
+    assert_eq!(error.code(), tonic::Code::DataLoss);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn corrupt_sealed_range_quarantines_only_affected_collection() {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
+        collections: vec![definition()],
+        recovery_log_bytes: 64 * 1024,
+        primary_delta_bytes: 256 * 1024,
+        ..TestServerOptions::default()
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
+    let mut documents = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("documents");
+    for index in 0..250 {
+        documents
+            .put_document(api::PutDocumentRequest {
+                collection: "Searchable".to_owned(),
+                document: Some(api::DocumentInput {
+                    representation: Some(api::document_input::Representation::Json(document(
+                        index,
+                        "category",
+                        &["tag"],
+                        None,
+                    ))),
+                }),
+                expiration: None,
+            })
+            .await
+            .expect("put");
+    }
+    server.shutdown().await.expect("shutdown");
+    let collection = std::fs::read_dir(data.path().join("collections"))
+        .expect("collections")
+        .next()
+        .expect("collection")
+        .expect("entry")
+        .path()
+        .join("documents");
+    let range_file = std::fs::read_dir(collection)
+        .expect("document files")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("range-g"))
+        })
+        .expect("sealed range");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(range_file)
+        .expect("range");
+    file.seek(SeekFrom::Start(144)).expect("seek");
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte).expect("read");
+    byte[0] ^= 0x80;
+    file.seek(SeekFrom::Start(144)).expect("seek");
+    file.write_all(&byte).expect("write");
+    file.sync_all().expect("sync");
+    let server = TestServer::start(options)
+        .await
+        .expect("healthy process starts");
+    let mut queries = QueryServiceClient::connect(server.endpoint())
+        .await
+        .expect("queries");
+    let error = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(range(
+                "score",
+                Some((api::field_value::Kind::Int64Value(1), true)),
+                Some((api::field_value::Kind::Int64Value(3), true)),
+            )),
+            fields: Vec::new(),
+            limit: 100,
+            explain: false,
+            cursor: String::new(),
+        })
+        .await
+        .expect_err("quarantined range collection");
     assert_eq!(error.code(), tonic::Code::DataLoss);
     server.shutdown().await.expect("shutdown");
 }
