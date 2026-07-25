@@ -84,7 +84,7 @@ def main() -> int:
                     timeout=5,
                 )
                 assert info.api_version == 1
-                assert info.storage_format_version == 0
+                assert info.storage_format_version == 1
                 assert info.request_id == "python-package-smoke"
 
                 live = client.Liveness(srotara_pb2.HealthRequest(), timeout=5)
