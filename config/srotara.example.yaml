@@ -14,4 +14,30 @@ shutdown_grace_ms: 5000
 log:
   filter: info
   json: true
-
+collections:
+  - name: products
+    schema_version: 1
+    expiration:
+      default_ttl: 24h
+      max_ttl: 7d
+      document_override: SHORTEN_ONLY
+    fields:
+      - name: product_id
+        value_type: STRING
+        cardinality: SCALAR
+        key: true
+        nullable: false
+      - name: category
+        value_type: STRING
+        cardinality: SCALAR
+        key: false
+        nullable: false
+        index:
+          type: STRING
+      - name: tags
+        value_type: STRING
+        cardinality: ARRAY
+        key: false
+        nullable: true
+        index:
+          type: STRING

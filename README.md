@@ -1,28 +1,32 @@
 # Srotara
 
-Srotara is a source-available, mmap-native cache engine written in
-Rust. Phase 0 establishes its versioned gRPC API, secure server lifecycle, test foundation,
-and cross-platform release pipeline.
+Srotara is a source-available, mmap-native cache engine written in Rust. Phase 1 establishes its
+versioned gRPC API, secure server lifecycle, mmap-native Storage Format V1, persistent collection
+catalog, normalized schemas, and cross-platform release pipeline.
 
 The server and core-engine source are licensed under the Server Side Public License,
 Version 1 (SSPL v1.0). This project is source-available and is not described as OSI open
 source.
 
-## Phase 0 capabilities
+## Current capabilities
 
 - Versioned `srotara.v1` Protobuf API
 - Server information, liveness, readiness, graceful shutdown, and standard gRPC health
-- Placeholder collection, document, and query services with typed error details
+- Collection administration and future document/query services with typed error details
 - YAML configuration with strict version and field validation
+- YAML and gRPC collection creation with identical schema normalization
+- Persistent generation-numbered catalog and per-collection manifests
+- Collection get/list/delete, expiration versioning, operation status, and storage status
+- Checked little-endian V1 headers, CRC32C blocks, SHA-256 references, and read-only mappings
 - Loopback-only plaintext development listener
 - Exclusive data-directory locking
 - Structured JSON logging and request IDs
 - Real-process integration-test harness with isolated ports and directories
-- Deterministic future-phase dataset generator and lifecycle load test
+- Deterministic datasets plus lifecycle, catalog, and primary-layout load tests
 - Windows x64 and Linux x64 package workflows
 
-Persistent records and indexes begin in Phase 1. Phase 0 intentionally does not introduce a
-temporary heap-native storage model.
+Document records and primary indexes begin in Phase 2; query execution begins in Phase 3. The
+engine does not introduce temporary heap-native canonical storage.
 
 ## Build
 
@@ -61,6 +65,9 @@ an OS-assigned port and an isolated temporary data directory.
 
 ```text
 cargo test -p srotara-server --test lifecycle --locked
+cargo test -p srotara-server --test catalog --locked
+cargo test -p srotara-storage --test golden --locked
+cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```
 
 Run a short lifecycle load test against a running server:
@@ -77,5 +84,18 @@ cargo run -p srotara-benchmarks --bin generate-dataset -- \
   --records 10000 --seed 20260725 --output artifacts/dataset.jsonl
 ```
 
-See `docs/platform-support.md` for platform tiers and `docs/adr/0001-phase-0-lifecycle.md`
-for Phase 0 design evidence.
+Run the Phase 1 catalog and primary-layout qualification workloads:
+
+```text
+cargo run --release --locked -p srotara-benchmarks --bin catalog-load -- \
+  --collections 10000 --page-size 250
+cargo run --release --locked -p srotara-benchmarks --bin primary-layout-bench -- \
+  --keys 1000000 --seed 20260725
+```
+
+The nightly native pipeline also starts the release server with 10,000 YAML-defined collections,
+paginates them through the generated Python gRPC driver, runs parallel mapped catalog reads during
+isolated create/delete churn, and records RSS, mapped bytes, handle stability, and latency.
+
+See `docs/storage-format-v1.md`, `docs/platform-support.md`, and the accepted architecture
+decisions under `docs/adr/`.

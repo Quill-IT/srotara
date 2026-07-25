@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use srotara_catalog::{CollectionDefinition, SchemaError};
 use thiserror::Error;
 
 /// Only configuration schema version accepted by Phase 0.
@@ -39,6 +41,9 @@ pub struct ServerConfig {
     /// Optional discovery file used by process supervisors and the integration harness.
     #[serde(default)]
     pub ready_file: Option<PathBuf>,
+    /// Collection definitions reconciled before readiness.
+    #[serde(default)]
+    pub collections: Vec<CollectionDefinition>,
 }
 
 /// gRPC listener and admission configuration.
@@ -133,6 +138,12 @@ pub enum ConfigError {
     /// The data path points to a non-directory entry.
     #[error("data_dir exists but is not a directory")]
     DataPathNotDirectory,
+    /// A bootstrap collection or schema is invalid.
+    #[error("invalid bootstrap collection: {0}")]
+    Collection(#[from] SchemaError),
+    /// Bootstrap collection names collide under the Phase 1 case rule.
+    #[error("bootstrap collection names must be unique ignoring ASCII case")]
+    DuplicateCollection,
 }
 
 impl ServerConfig {
@@ -208,6 +219,14 @@ impl ServerConfig {
             return Err(ConfigError::DataPathNotDirectory);
         }
 
+        let mut collection_names = BTreeSet::new();
+        for collection in &self.collections {
+            collection.normalize()?;
+            if !collection_names.insert(collection.name.to_ascii_lowercase()) {
+                return Err(ConfigError::DuplicateCollection);
+            }
+        }
+
         Ok(ValidatedConfig {
             source: self,
             listen,
@@ -256,6 +275,7 @@ mod tests {
                 json: true,
             },
             ready_file: None,
+            collections: Vec::new(),
         }
     }
 

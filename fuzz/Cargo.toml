@@ -1,0 +1,38 @@
+[package]
+name = "srotara-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_yaml = "0.9"
+srotara-catalog = { path = "../crates/srotara-catalog" }
+srotara-storage = { path = "../crates/srotara-storage" }
+tempfile = "3.20"
+
+[[bin]]
+name = "storage_v1"
+path = "fuzz_targets/storage_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_yaml"
+path = "fuzz_targets/schema_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog_recovery"
+path = "fuzz_targets/catalog_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

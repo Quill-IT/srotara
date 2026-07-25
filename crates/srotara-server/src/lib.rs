@@ -7,6 +7,7 @@ mod service;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use data_dir::{DataDirectoryError, DataDirectoryLock};
@@ -16,6 +17,7 @@ use srotara_api::v1::collection_service_server::CollectionServiceServer;
 use srotara_api::v1::document_service_server::DocumentServiceServer;
 use srotara_api::v1::lifecycle_service_server::LifecycleServiceServer;
 use srotara_api::v1::query_service_server::QueryServiceServer;
+use srotara_catalog::{Catalog, CatalogError};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -41,6 +43,12 @@ pub enum ServerError {
     /// The readiness discovery file could not be managed.
     #[error("ready-file operation failed: {0}")]
     ReadyFile(#[source] std::io::Error),
+    /// Catalog mapping, validation, or publication failed.
+    #[error("catalog startup failed: {0}")]
+    Catalog(#[from] CatalogError),
+    /// YAML definitions conflict with persistent collection schemas.
+    #[error("bootstrap collection conflicts: {0}")]
+    BootstrapConflicts(String),
 }
 
 /// Machine-readable readiness discovery state.
@@ -58,12 +66,19 @@ struct ReadyFile<'a> {
 /// Runs one real Srotara server until Ctrl+C or a successful Shutdown RPC.
 pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
     let data_lock = DataDirectoryLock::acquire(&config.source.data_dir)?;
+    let catalog = Arc::new(Catalog::open(&config.source.data_dir)?);
+    let reconciliation = catalog.reconcile(&config.source.collections)?;
+    if !reconciliation.conflicts.is_empty() {
+        return Err(ServerError::BootstrapConflicts(
+            reconciliation.conflicts.join(","),
+        ));
+    }
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(ServerError::Bind)?;
     let local_address = listener.local_addr().map_err(ServerError::Bind)?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = ServiceState::new(config.source.node_id.clone(), shutdown_tx);
+    let state = ServiceState::new(config.source.node_id.clone(), shutdown_tx, catalog);
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter

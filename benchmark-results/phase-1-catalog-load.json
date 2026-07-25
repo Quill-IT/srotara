@@ -1,0 +1,19 @@
+{
+  "benchmark": "srotara-catalog-load-v1",
+  "collections": 10000,
+  "batch_create_milliseconds": 173924,
+  "restart_milliseconds": 331,
+  "list_operations": 40,
+  "get_operations": 10000,
+  "get_latency_microseconds": {
+    "p50": 8,
+    "p95": 9,
+    "p99": 11,
+    "p999": 66,
+    "maximum": 155
+  },
+  "catalog_generation": 2,
+  "mapped_bytes": 2070152,
+  "mapped_file_count": 1,
+  "active_manifest_file_bytes": 1840000
+}

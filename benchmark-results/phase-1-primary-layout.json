@@ -1,0 +1,63 @@
+{
+  "benchmark": "srotara-primary-layout-v1",
+  "keys": 1000000,
+  "seed": 20260725,
+  "hash_results": [
+    {
+      "algorithm": "XXH3-64-v0.8",
+      "operations_per_second": 547435265.7798215,
+      "checksum": 17344188670815274654
+    },
+    {
+      "algorithm": "FNV1A-64",
+      "operations_per_second": 140845070.4225352,
+      "checksum": 8854001602611015032
+    },
+    {
+      "algorithm": "SipHash-DefaultHasher",
+      "operations_per_second": 90194911.20310992,
+      "checksum": 16434736452817701341
+    }
+  ],
+  "probing_results": [
+    {
+      "strategy": "linear",
+      "load_factor": 0.7,
+      "average_probe_count": 2.1639216733446593,
+      "maximum_probe_count": 137,
+      "insertions_per_second": 40300384.88357409
+    },
+    {
+      "strategy": "linear",
+      "load_factor": 0.8,
+      "average_probe_count": 2.9724769329804737,
+      "maximum_probe_count": 226,
+      "insertions_per_second": 37520966.49386548
+    },
+    {
+      "strategy": "linear",
+      "load_factor": 0.85,
+      "average_probe_count": 3.789882967253046,
+      "maximum_probe_count": 372,
+      "insertions_per_second": 38447459.23561384
+    },
+    {
+      "strategy": "linear",
+      "load_factor": 0.9,
+      "average_probe_count": 5.393072930684802,
+      "maximum_probe_count": 948,
+      "insertions_per_second": 32485989.672977626
+    }
+  ],
+  "selected": {
+    "algorithm": "XXH3-64",
+    "algorithm_version": "xxHash 0.8 stable output",
+    "seed_encoding": "first 8 bytes of SHA-256(collection_id || 'primary-v1'), little-endian",
+    "probing": "linear open addressing with full-key verification",
+    "slot_bytes": 32,
+    "maximum_load_factor": 0.7,
+    "maximum_probe_count": 64,
+    "block_bytes": 65536,
+    "alignment_bytes": 8
+  }
+}

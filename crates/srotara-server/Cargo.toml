@@ -10,7 +10,9 @@ build = "build.rs"
 
 [dependencies]
 srotara-api.workspace = true
+srotara-catalog.workspace = true
 srotara-observability.workspace = true
+srotara-storage.workspace = true
 bytes.workspace = true
 clap.workspace = true
 fs2.workspace = true
@@ -41,4 +43,3 @@ workspace = true
 [[bin]]
 name = "srotara-server"
 path = "src/main.rs"
-

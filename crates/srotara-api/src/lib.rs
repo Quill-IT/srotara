@@ -10,8 +10,8 @@ pub mod v1 {
         tonic::include_file_descriptor_set!("srotara_descriptor");
 }
 
-/// Stable numeric API version advertised by Phase 0 servers.
+/// Stable numeric API version.
 pub const API_VERSION: u32 = 1;
 
-/// Storage format zero means that no canonical engine format has been published yet.
-pub const STORAGE_FORMAT_VERSION: u32 = 0;
+/// Published mmap-native Storage Format V1.
+pub const STORAGE_FORMAT_VERSION: u32 = 1;
