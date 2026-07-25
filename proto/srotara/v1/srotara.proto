@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package srotara.v1;
+
+// LifecycleService is the node-local bootstrap and operational surface.
+service LifecycleService {
+  rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo);
+  rpc Liveness(HealthRequest) returns (HealthResponse);
+  rpc Readiness(HealthRequest) returns (HealthResponse);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+// CollectionService is reserved for Phase 1 catalog operations.
+service CollectionService {
+  rpc CreateCollection(CreateCollectionRequest) returns (CollectionResponse);
+}
+
+// DocumentService is reserved for Phase 2 CRUD and ingestion.
+service DocumentService {
+  rpc PutDocument(PutDocumentRequest) returns (DocumentResponse);
+}
+
+// QueryService is reserved for the Phase 3+ query engine.
+service QueryService {
+  rpc ExecuteQuery(ExecuteQueryRequest) returns (QueryResponse);
+}
+
+message GetServerInfoRequest {}
+
+message ServerInfo {
+  string product = 1;
+  string version = 2;
+  string commit = 3;
+  string target = 4;
+  string profile = 5;
+  uint32 api_version = 6;
+  uint32 storage_format_version = 7;
+  string node_id = 8;
+  repeated string capabilities = 9;
+  string request_id = 10;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool serving = 1;
+  string status = 2;
+  string node_id = 3;
+  string request_id = 4;
+}
+
+message ShutdownRequest {
+  string reason = 1;
+}
+
+message ShutdownResponse {
+  bool accepted = 1;
+  string request_id = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  ERROR_CODE_UNSUPPORTED = 2;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 3;
+  ERROR_CODE_FAILED_PRECONDITION = 4;
+  ERROR_CODE_INTERNAL = 5;
+}
+
+message ErrorDetail {
+  ErrorCode code = 1;
+  string reason = 2;
+  string request_id = 3;
+  bool retryable = 4;
+}
+
+message CreateCollectionRequest {
+  string name = 1;
+}
+
+message CollectionResponse {
+  string collection_id = 1;
+}
+
+message PutDocumentRequest {
+  string collection = 1;
+  bytes document = 2;
+}
+
+message DocumentResponse {
+  string document_id = 1;
+}
+
+message ExecuteQueryRequest {
+  string collection = 1;
+  bytes query = 2;
+}
+
+message QueryResponse {
+  repeated bytes documents = 1;
+}
+

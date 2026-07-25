@@ -1,0 +1,152 @@
+name: Stable release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  qualify:
+    name: Qualify ${{ matrix.target }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: target/release/srotara-server.exe
+            archive_glob: artifacts/package/*.zip*
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            executable: target/release/srotara-server
+            archive_glob: artifacts/package/*.tar.gz*
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SROTARA_TEST_ARTIFACT_ROOT: ${{ github.workspace }}/artifacts/test-diagnostics
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python driver runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Install client and SBOM tooling
+        run: |
+          python -m pip install --requirement clients/python/requirements.txt
+          cargo install cargo-cyclonedx --version 0.5.9 --locked
+
+      - name: Validate, integrate, and build exact tagged commit
+        shell: pwsh
+        run: |
+          if ($IsWindows) { Set-ExecutionPolicy -Scope Process Bypass -Force }
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --locked -- --test-threads=4
+          cargo build --release --locked -p srotara-server --bin srotara-server
+          ./clients/python/generate.ps1
+
+      - name: Generate release SBOM
+        shell: pwsh
+        run: |
+          cargo cyclonedx `
+            --manifest-path crates/srotara-server/Cargo.toml `
+            --all `
+            --all-features `
+            --format json `
+            --override-filename srotara-server
+          New-Item -ItemType Directory -Force artifacts/sbom | Out-Null
+          Copy-Item crates/srotara-server/srotara-server.json artifacts/sbom/srotara-server.cdx.json
+
+      - name: Package and smoke Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          ./scripts/package.ps1 `
+            -Binary "${{ matrix.executable }}" `
+            -Target "${{ matrix.target }}" `
+            -OutputDirectory artifacts/package `
+            -Version $version
+          $archive = Get-ChildItem artifacts/package/*.zip | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath artifacts/extracted
+          $server = Get-ChildItem artifacts/extracted -Recurse -Filter srotara-server.exe |
+            Select-Object -First 1
+          python clients/python/package_smoke.py --server $server.FullName
+
+      - name: Package and smoke Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/package.sh \
+            "${{ matrix.executable }}" \
+            "${{ matrix.target }}" \
+            artifacts/package \
+            "$version"
+          mkdir -p artifacts/extracted
+          archive="$(find artifacts/package -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          tar -xzf "$archive" -C artifacts/extracted
+          server="$(find artifacts/extracted -type f -name srotara-server -print -quit)"
+          python clients/python/package_smoke.py --server "$server"
+
+      - name: Upload qualified immutable package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ matrix.archive_glob }}
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: Attest and publish GitHub release
+    needs: qualify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Download qualified packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Create release manifest
+        run: |
+          python scripts/release_manifest.py \
+            release \
+            --version "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA"
+
+      - name: Attest release files when repository plan supports attestations
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: release/*
+
+      - name: Publish immutable GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --verify-tag \
+            --generate-notes \
+            --title "Srotara $GITHUB_REF_NAME"

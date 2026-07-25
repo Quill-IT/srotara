@@ -1,0 +1,16 @@
+/target/
+/.idea/
+/.vscode/
+*.swp
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+.venv/
+/clients/python/generated/
+/crates/*/srotara-server.json
+/artifacts/
+/benchmark-results/*.json
+!/benchmark-results/schema.json

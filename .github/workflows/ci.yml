@@ -1,0 +1,200 @@
+name: Phase 0 CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase0-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  validate:
+    name: Format, lint, component tests, dependencies, and SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Record toolchain
+        run: |
+          rustc --version --verbose
+          cargo --version
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Unit and component tests
+        run: cargo test --workspace --lib --bins --locked
+
+      - name: Dependency vulnerability, source, and license policy
+        run: |
+          cargo install cargo-deny --version 0.19.4 --locked
+          cargo deny check
+
+      - name: Generate server CycloneDX SBOM
+        run: |
+          cargo install cargo-cyclonedx --version 0.5.9 --locked
+          cargo cyclonedx \
+            --manifest-path crates/srotara-server/Cargo.toml \
+            --all \
+            --all-features \
+            --format json \
+            --override-filename srotara-server
+          mkdir -p artifacts/sbom
+          cp crates/srotara-server/srotara-server.json artifacts/sbom/srotara-server.cdx.json
+
+      - name: Verify deterministic dataset generator
+        run: |
+          mkdir -p artifacts/datasets
+          cargo run --locked -p srotara-benchmarks --bin generate-dataset -- \
+            --records 1000 --seed 20260725 --output artifacts/datasets/first.jsonl
+          cargo run --locked -p srotara-benchmarks --bin generate-dataset -- \
+            --records 1000 --seed 20260725 --output artifacts/datasets/second.jsonl
+          cmp artifacts/datasets/first.jsonl artifacts/datasets/second.jsonl
+          cmp artifacts/datasets/first.manifest.json artifacts/datasets/second.manifest.json
+          python -m json.tool benchmark-results/schema.json > /dev/null
+
+      - name: Upload SBOM and validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: phase0-validation-${{ github.sha }}
+          path: |
+            artifacts/sbom
+            artifacts/datasets/*.manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+  native:
+    name: ${{ matrix.label }} native integration and package
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 MSVC Tier 1
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: target/release/srotara-server.exe
+            archive_glob: artifacts/package/*.zip
+          - label: Linux x64 GNU Tier 1
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            executable: target/release/srotara-server
+            archive_glob: artifacts/package/*.tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SROTARA_TEST_ARTIFACT_ROOT: ${{ github.workspace }}/artifacts/test-diagnostics
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Python driver runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Install generated-client dependencies
+        run: python -m pip install --requirement clients/python/requirements.txt
+
+      - name: Generate Python client
+        shell: pwsh
+        run: |
+          if ($IsWindows) { Set-ExecutionPolicy -Scope Process Bypass -Force }
+          ./clients/python/generate.ps1
+
+      - name: Real-server integration tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          cargo test -p srotara-server --test lifecycle --locked -- --test-threads=4 2>&1 |
+            Tee-Object artifacts/integration-test-output.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build tested release binary
+        run: cargo build --release --locked --bin srotara-server -p srotara-server
+
+      - name: Download SBOM from validated commit
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: phase0-validation-${{ github.sha }}
+          path: artifacts/validation
+
+      - name: Place SBOM in package input
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/sbom | Out-Null
+          Copy-Item artifacts/validation/sbom/* artifacts/sbom/
+
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          ./scripts/package.ps1 `
+            -Binary "${{ matrix.executable }}" `
+            -Target "${{ matrix.target }}" `
+            -OutputDirectory artifacts/package
+          $archive = Get-ChildItem artifacts/package/*.zip | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath artifacts/extracted
+          $server = Get-ChildItem artifacts/extracted -Recurse -Filter srotara-server.exe |
+            Select-Object -First 1
+          python clients/python/package_smoke.py --server $server.FullName
+
+      - name: Package Linux x64
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/package.sh \
+            "${{ matrix.executable }}" \
+            "${{ matrix.target }}" \
+            artifacts/package
+          mkdir -p artifacts/extracted
+          archive="$(find artifacts/package -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          tar -xzf "$archive" -C artifacts/extracted
+          server="$(find artifacts/extracted -type f -name srotara-server -print -quit)"
+          python clients/python/package_smoke.py --server "$server"
+
+      - name: Short lifecycle concurrency baseline
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p srotara-benchmarks --bin lifecycle-load
+          $load = if ($IsWindows) {
+            "target/release/lifecycle-load.exe"
+          } else {
+            "target/release/lifecycle-load"
+          }
+          python clients/python/run_load.py `
+            --server "${{ matrix.executable }}" `
+            --load-binary $load `
+            --clients 100 `
+            --duration-seconds 10 `
+            --output artifacts/phase0-lifecycle-baseline.json
+
+      - name: Upload installable package and test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: srotara-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            ${{ matrix.archive_glob }}
+            ${{ matrix.archive_glob }}.sha256
+            artifacts/phase0-lifecycle-baseline.json
+            artifacts/integration-test-output.txt
+            artifacts/test-diagnostics
+          if-no-files-found: warn
+          retention-days: 30

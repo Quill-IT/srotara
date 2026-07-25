@@ -1,0 +1,181 @@
+//! Srotara server lifecycle and transport implementation.
+
+pub mod config;
+mod data_dir;
+mod service;
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use data_dir::{DataDirectoryError, DataDirectoryLock};
+use serde::Serialize;
+use service::ServiceState;
+use srotara_api::v1::collection_service_server::CollectionServiceServer;
+use srotara_api::v1::document_service_server::DocumentServiceServer;
+use srotara_api::v1::lifecycle_service_server::LifecycleServiceServer;
+use srotara_api::v1::query_service_server::QueryServiceServer;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Server;
+use tracing::{error, info};
+use uuid::Uuid;
+
+use crate::config::ValidatedConfig;
+
+/// Fatal server startup or lifecycle failure.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// The data directory could not be exclusively acquired.
+    #[error(transparent)]
+    DataDirectory(#[from] DataDirectoryError),
+    /// The gRPC socket could not be bound.
+    #[error("unable to bind gRPC listener: {0}")]
+    Bind(#[source] std::io::Error),
+    /// The gRPC server failed.
+    #[error("gRPC server failed: {0}")]
+    Transport(#[from] tonic::transport::Error),
+    /// The readiness discovery file could not be managed.
+    #[error("ready-file operation failed: {0}")]
+    ReadyFile(#[source] std::io::Error),
+}
+
+/// Machine-readable readiness discovery state.
+#[derive(Debug, Serialize)]
+struct ReadyFile<'a> {
+    config_version: u32,
+    api_version: u32,
+    node_id: &'a str,
+    grpc_address: String,
+    process_id: u32,
+    commit: &'a str,
+    target: &'a str,
+}
+
+/// Runs one real Srotara server until Ctrl+C or a successful Shutdown RPC.
+pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
+    let data_lock = DataDirectoryLock::acquire(&config.source.data_dir)?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(ServerError::Bind)?;
+    let local_address = listener.local_addr().map_err(ServerError::Bind)?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let state = ServiceState::new(config.source.node_id.clone(), shutdown_tx);
+
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<LifecycleServiceServer<ServiceState>>()
+        .await;
+    state.mark_ready();
+
+    if let Some(path) = &config.source.ready_file {
+        publish_ready_file(path, &config, local_address)?;
+    }
+
+    info!(
+        event = "server_ready",
+        node_id = config.source.node_id,
+        grpc_address = %local_address,
+        data_dir = %config.source.data_dir.display(),
+        lock_file = %data_lock.path().display(),
+        api_version = srotara_api::API_VERSION,
+        storage_format_version = srotara_api::STORAGE_FORMAT_VERSION,
+        "server is ready"
+    );
+
+    let max_decode = config.source.grpc.max_decoding_message_bytes;
+    let max_encode = config.source.grpc.max_encoding_message_bytes;
+    let lifecycle = LifecycleServiceServer::new(state.clone())
+        .max_decoding_message_size(max_decode)
+        .max_encoding_message_size(max_encode);
+    let collections = CollectionServiceServer::new(state.clone())
+        .max_decoding_message_size(max_decode)
+        .max_encoding_message_size(max_encode);
+    let documents = DocumentServiceServer::new(state.clone())
+        .max_decoding_message_size(max_decode)
+        .max_encoding_message_size(max_encode);
+    let queries = QueryServiceServer::new(state.clone())
+        .max_decoding_message_size(max_decode)
+        .max_encoding_message_size(max_encode);
+
+    let ctrl_c_state = state.clone();
+    let ready_file = config.source.ready_file.clone();
+    let shutdown = async move {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    error!(%error, "ctrl_c_handler_failed");
+                }
+                ctrl_c_state.mark_not_ready();
+            }
+            result = shutdown_rx.changed() => {
+                if result.is_err() {
+                    error!("shutdown_signal_channel_closed");
+                }
+            }
+        }
+    };
+
+    let serve_result = Server::builder()
+        .tcp_nodelay(true)
+        .load_shed(true)
+        .concurrency_limit_per_connection(config.source.grpc.max_concurrent_requests)
+        .max_concurrent_streams(Some(
+            u32::try_from(config.source.grpc.max_concurrent_requests).unwrap_or(u32::MAX),
+        ))
+        .timeout(Duration::from_millis(config.source.grpc.request_timeout_ms))
+        .add_service(health_service)
+        .add_service(lifecycle)
+        .add_service(collections)
+        .add_service(documents)
+        .add_service(queries)
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+        .await;
+
+    state.mark_not_ready();
+    if let Some(path) = &ready_file {
+        remove_ready_file(path);
+    }
+    info!(event = "server_stopped", "server shut down cleanly");
+    serve_result.map_err(ServerError::Transport)
+}
+
+fn publish_ready_file(
+    path: &Path,
+    config: &ValidatedConfig,
+    address: SocketAddr,
+) -> Result<(), ServerError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(ServerError::ReadyFile)?;
+    }
+    if path.exists() {
+        fs::remove_file(path).map_err(ServerError::ReadyFile)?;
+    }
+
+    let state = ReadyFile {
+        config_version: config.source.config_version,
+        api_version: srotara_api::API_VERSION,
+        node_id: &config.source.node_id,
+        grpc_address: address.to_string(),
+        process_id: std::process::id(),
+        commit: env!("SROTARA_BUILD_COMMIT"),
+        target: env!("SROTARA_BUILD_TARGET"),
+    };
+    let bytes = serde_json::to_vec(&state).map_err(|error| {
+        ServerError::ReadyFile(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })?;
+    let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    fs::write(&temporary, bytes).map_err(ServerError::ReadyFile)?;
+    fs::rename(&temporary, path).map_err(ServerError::ReadyFile)
+}
+
+fn remove_ready_file(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        error!(path = %path.display(), %error, "ready_file_cleanup_failed");
+    }
+}

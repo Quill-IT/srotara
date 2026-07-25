@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quill-it.github.io/srotara/benchmark-result-v1.schema.json",
+  "title": "Srotara benchmark result v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "benchmark",
+    "timestamp_epoch_seconds",
+    "server_endpoint",
+    "clients",
+    "duration_seconds",
+    "calls",
+    "errors",
+    "throughput_calls_per_second",
+    "unary_latency_microseconds",
+    "connection_latency_microseconds"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "benchmark": { "type": "string", "minLength": 1 },
+    "timestamp_epoch_seconds": { "type": "integer", "minimum": 0 },
+    "server_endpoint": { "type": "string", "minLength": 1 },
+    "clients": { "type": "integer", "minimum": 1 },
+    "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
+    "calls": { "type": "integer", "minimum": 0 },
+    "errors": { "type": "integer", "minimum": 0 },
+    "throughput_calls_per_second": { "type": "number", "minimum": 0 },
+    "unary_latency_microseconds": {
+      "$ref": "#/$defs/latency"
+    },
+    "connection_latency_microseconds": {
+      "$ref": "#/$defs/latency"
+    }
+  },
+  "$defs": {
+    "latency": {
+      "type": "object",
+      "required": ["minimum", "p50", "p95", "p99", "p999", "maximum"],
+      "properties": {
+        "minimum": { "type": "integer", "minimum": 0 },
+        "p50": { "type": "integer", "minimum": 0 },
+        "p95": { "type": "integer", "minimum": 0 },
+        "p99": { "type": "integer", "minimum": 0 },
+        "p999": { "type": "integer", "minimum": 0 },
+        "maximum": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

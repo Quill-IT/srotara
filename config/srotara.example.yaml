@@ -1,0 +1,17 @@
+config_version: 1
+mode: development
+node_id: local-dev-1
+data_dir: ./data
+grpc:
+  listen: 127.0.0.1:7777
+  max_decoding_message_bytes: 65536
+  max_encoding_message_bytes: 4194304
+  max_concurrent_requests: 1024
+  request_timeout_ms: 30000
+  tls:
+    enabled: false
+shutdown_grace_ms: 5000
+log:
+  filter: info
+  json: true
+
