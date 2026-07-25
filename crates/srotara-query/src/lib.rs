@@ -7,7 +7,7 @@ pub const MAX_QUERY_NODES: usize = 1_024;
 /// Maximum returned documents when no lower server policy applies.
 pub const MAX_QUERY_LIMIT: usize = 10_000;
 
-/// Exact scalar accepted by equality predicates.
+/// Typed scalar accepted by predicates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryValue {
     /// Whole field is null.
@@ -30,7 +30,33 @@ pub enum QueryValue {
     Bytes(Vec<u8>),
 }
 
-/// Boolean exact-match expression.
+/// Inclusive or exclusive range boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryBound {
+    /// Typed boundary value.
+    pub value: QueryValue,
+    /// Whether the boundary value itself matches.
+    pub inclusive: bool,
+}
+
+/// Built-in comparison evaluated after indexed candidate reduction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComparisonOperator {
+    /// Equal.
+    Eq,
+    /// Not equal.
+    Ne,
+    /// Less than.
+    Lt,
+    /// Less than or equal.
+    Le,
+    /// Greater than.
+    Gt,
+    /// Greater than or equal.
+    Ge,
+}
+
+/// Boolean typed expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
     /// Scalar equality or array membership.
@@ -38,6 +64,24 @@ pub enum Expression {
         /// Schema field name.
         field: String,
         /// Exact typed value.
+        value: QueryValue,
+    },
+    /// Numeric, date, or timestamp range. Array fields match when any element is in range.
+    Range {
+        /// Schema field name.
+        field: String,
+        /// Optional lower boundary.
+        lower: Option<QueryBound>,
+        /// Optional upper boundary.
+        upper: Option<QueryBound>,
+    },
+    /// Typed residual comparison evaluated only after index candidate reduction.
+    Residual {
+        /// Schema field name.
+        field: String,
+        /// Comparison.
+        operator: ComparisonOperator,
+        /// Typed scalar.
         value: QueryValue,
     },
     /// All children must match.
@@ -75,8 +119,17 @@ impl Expression {
             return Err(QueryModelError::Limit);
         }
         match self {
-            Self::Equals { field, .. } if field.is_empty() => Err(QueryModelError::Invalid),
-            Self::Equals { .. } => Ok(()),
+            Self::Equals { field, .. }
+            | Self::Residual { field, .. }
+            | Self::Range { field, .. }
+                if field.is_empty() =>
+            {
+                Err(QueryModelError::Invalid)
+            }
+            Self::Range { lower, upper, .. } if lower.is_none() && upper.is_none() => {
+                Err(QueryModelError::Invalid)
+            }
+            Self::Equals { .. } | Self::Range { .. } | Self::Residual { .. } => Ok(()),
             Self::And(children) | Self::Or(children) => {
                 if children.is_empty() {
                     return Err(QueryModelError::Invalid);
@@ -92,7 +145,7 @@ impl Expression {
 }
 
 /// Current implementation milestone for diagnostics.
-pub const PHASE_STATUS: &str = "phase-3-equality";
+pub const PHASE_STATUS: &str = "phase-4-range-ttl-pagination";
 
 #[cfg(test)]
 mod tests {

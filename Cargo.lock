@@ -1352,6 +1352,7 @@ dependencies = [
  "base64",
  "chrono",
  "serde_json",
+ "sha2",
  "srotara-catalog",
  "srotara-index",
  "srotara-query",

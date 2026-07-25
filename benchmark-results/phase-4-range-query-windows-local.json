@@ -1,0 +1,32 @@
+{
+  "benchmark": "srotara-phase4-range-query-load-v1",
+  "generated_at_epoch_seconds": 1785021951,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 191 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "python": "3.12.13"
+  },
+  "records": 10000,
+  "indexed_fields": 7,
+  "ingest_documents_per_second": 5422.993492629661,
+  "randomized_oracle_operations": 100000,
+  "server_queries": 1001,
+  "range_width_maximum": 101,
+  "pagination_documents": 1000,
+  "oracle_operations_per_second": 59276.82276108914,
+  "query_latency_microseconds": {
+    "p50": 349,
+    "p95": 3543,
+    "p99": 3895,
+    "p999": 4320
+  },
+  "rss_bytes": {
+    "before": 6385664,
+    "after_ingest": 45383680,
+    "after_queries": 44654592
+  },
+  "restart_milliseconds": 390.99999994505197,
+  "item_errors": 0
+}

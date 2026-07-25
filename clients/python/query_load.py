@@ -1,4 +1,4 @@
-"""Phase 3 public-gRPC equality/boolean load and randomized oracle gate."""
+"""Phase 4 public-gRPC equality/range/pagination load and randomized oracle gate."""
 
 from __future__ import annotations
 
@@ -60,8 +60,10 @@ def document_item(index: int) -> srotara_pb2.PutDocumentItem:
             "id": f"record-{index:012}",
             "category": f"category-{index % 1000:04}",
             "score": index,
+            "score_samples": [index, index + 1],
             "bucket": index % 100,
             "day": f"2026-{1 + (index % 12):02}-{1 + (index % 28):02}",
+            "created": f"2026-01-01T{index % 24:02}:{index % 60:02}:00Z",
             "tags": [f"tag-{index % 32:02}", f"tag-{(index + 7) % 32:02}"],
         },
         separators=(",", ":"),
@@ -77,6 +79,23 @@ def equality(field: str, **value: object) -> srotara_pb2.QueryExpression:
     return srotara_pb2.QueryExpression(
         equals=srotara_pb2.EqualityPredicate(
             field=field, value=srotara_pb2.FieldValue(**value)
+        )
+    )
+
+def int64_range(
+    field: str, lower: int, upper: int
+) -> srotara_pb2.QueryExpression:
+    return srotara_pb2.QueryExpression(
+        range=srotara_pb2.RangePredicate(
+            field=field,
+            lower=srotara_pb2.QueryBound(
+                value=srotara_pb2.FieldValue(int64_value=lower),
+                inclusive=True,
+            ),
+            upper=srotara_pb2.QueryBound(
+                value=srotara_pb2.FieldValue(int64_value=upper),
+                inclusive=True,
+            ),
         )
     )
 
@@ -165,8 +184,10 @@ def main() -> int:
                             for name, value_type, cardinality, index_type in [
                                 ("category", "STRING", "SCALAR", "STRING"),
                                 ("score", "INT64", "SCALAR", "NUMERIC"),
+                                ("score_samples", "INT64", "ARRAY", "NUMERIC"),
                                 ("bucket", "INT64", "SCALAR", "NUMERIC"),
                                 ("day", "DATE", "SCALAR", "DATE"),
+                                ("created", "TIMESTAMP", "SCALAR", "TIMESTAMP"),
                                 ("tags", "STRING", "ARRAY", "STRING"),
                             ]
                         ],
@@ -211,12 +232,12 @@ def main() -> int:
                 with grpc.insecure_channel(endpoint) as channel:
                     queries = srotara_pb2_grpc.QueryServiceStub(channel)
                     for operation in range(args.randomized_operations):
-                        use_score = bool(rng.getrandbits(1))
-                        if use_score:
+                        query_kind = rng.randrange(3)
+                        if query_kind == 0:
                             value = rng.randrange(args.records)
                             expression = equality("score", int64_value=value)
                             expected = 1
-                        else:
+                        elif query_kind == 1:
                             value = rng.randrange(1000)
                             expression = equality(
                                 "category",
@@ -226,6 +247,11 @@ def main() -> int:
                                 10_000,
                                 expected_modulo(args.records, 1000, value),
                             )
+                        else:
+                            lower = rng.randrange(args.records)
+                            upper = min(args.records - 1, lower + rng.randrange(1, 101))
+                            expression = int64_range("score", lower, upper)
+                            expected = upper - lower + 1
                         if operation % args.server_query_stride == 0:
                             actual, latency = execute(queries, expression)
                             if actual != expected:
@@ -249,6 +275,43 @@ def main() -> int:
                             f"array membership expected={tag_expected} actual={tag_actual}"
                         )
                     latencies.append(tag_latency)
+                    array_actual, array_latency = execute(
+                        queries,
+                        int64_range(
+                            "score_samples",
+                            min(args.records - 1, 500),
+                            min(args.records - 1, 500),
+                        ),
+                    )
+                    array_expected = 1 if args.records == 1 else 2
+                    if array_actual != array_expected:
+                        raise AssertionError(
+                            f"range array expected={array_expected} actual={array_actual}"
+                        )
+                    latencies.append(array_latency)
+                    page_cursor = ""
+                    paged = 0
+                    while True:
+                        page = queries.ExecuteQuery(
+                            srotara_pb2.ExecuteQueryRequest(
+                                collection="Searchable",
+                                expression=int64_range(
+                                    "score", 0, min(args.records - 1, 999)
+                                ),
+                                fields=["id"],
+                                limit=113,
+                                cursor=page_cursor,
+                            ),
+                            timeout=60,
+                        )
+                        paged += len(page.documents)
+                        page_cursor = page.next_cursor
+                        if not page_cursor:
+                            break
+                    if paged != min(args.records, 1000):
+                        raise AssertionError(
+                            f"pagination expected={min(args.records, 1000)} actual={paged}"
+                        )
                 oracle_seconds = max(time.monotonic() - oracle_started, 1e-9)
                 rss_after_queries = observed.memory_info().rss
 
@@ -298,7 +361,7 @@ def main() -> int:
                     )
                 process.wait(timeout=45)
                 report = {
-                    "benchmark": "srotara-phase3-equality-query-load-v1",
+                    "benchmark": "srotara-phase4-range-query-load-v1",
                     "generated_at_epoch_seconds": int(time.time()),
                     "system": {
                         "platform": platform.platform(),
@@ -308,10 +371,12 @@ def main() -> int:
                         "python": platform.python_version(),
                     },
                     "records": args.records,
-                    "indexed_fields": 5,
+                    "indexed_fields": 7,
                     "ingest_documents_per_second": args.records / ingest_seconds,
                     "randomized_oracle_operations": args.randomized_operations,
                     "server_queries": server_queries + 1,
+                    "range_width_maximum": 101,
+                    "pagination_documents": min(args.records, 1000),
                     "oracle_operations_per_second": (
                         args.randomized_operations / oracle_seconds
                     ),

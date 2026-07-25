@@ -386,11 +386,32 @@ pairs.
 
 ## 12. Range run
 
-Common kind/block kind: `8`. Entries are sorted `(canonical_value, document_id)` pairs. The payload
-header declares logical type, entry count, fixed entry bytes where applicable, and value/entry
-section offsets. `INT64`, days, timestamps, and scaled decimals use sign-bit-flipped big-significance
-canonical keys stored in declared little-endian fields; FLOAT64 uses the V1 total-order transform,
-normalizes `-0` to `0`, permits infinities, and excludes indexed NaN.
+Common kind/block kind: `8`. Entries sort by `(field_id, value_type, sortable_key, document_id)`.
+The 32-byte payload header contains magic `SRTRRNG1`, entry count, entry-section relative offset,
+and entry-section byte length. Every entry is 40 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 2 | Field ID |
+| 2 | 1 | Record value-type tag |
+| 3 | 1 | Sortable-key length, `1..16` |
+| 4 | 16 | Sortable key followed by zero padding |
+| 20 | 4 | Reserved zero |
+| 24 | 8 | Document ID |
+| 32 | 4 | CRC32C over bytes `[0,32)` |
+| 36 | 4 | Reserved zero |
+
+`INT64` and timestamps use sign-bit-flipped big-endian `u64`; dates use sign-bit-flipped
+big-endian `u32`; scaled decimals use sign-bit-flipped big-endian `u128`. FLOAT64 normalizes
+`-0` to `0`; positive encodings flip the sign bit and negative encodings invert all bits.
+Infinities are permitted and indexed NaN is rejected.
+
+The active range delta uses common kind `11`, a 64-byte header at absolute offset 64 with magic
+`SRTRRDL1`, entry count, entry capacity, CRC32C over bytes `[0,24)`, and reserved zeros. Fixed
+40-byte entries begin at absolute offset 128. They use the immutable layout except byte 36 is an
+operation (`1 ADD`, `2 REMOVE`) and bytes `[37,40)` remain zero. It is append-only, preallocated,
+and bounded. Lookup applies markers in append order, then current-primary and full-predicate
+validation rejects stale versions. Phase 6 compaction omits removed/stale entries from new runs.
 
 ## 13. Visibility, null, tombstone, and expiration
 

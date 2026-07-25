@@ -3,6 +3,7 @@
 mod equality;
 mod mutable_document;
 mod mutable_equality;
+mod range;
 
 pub use equality::{
     EqualityBuilder, EqualityError, EqualityIndex, EqualityTerm, PostingRepresentation,
@@ -10,6 +11,9 @@ pub use equality::{
 };
 pub use mutable_document::MutableDocumentDelta;
 pub use mutable_equality::MutableEqualityDelta;
+pub use range::{
+    MutableRangeDelta, RangeBound, RangeBuilder, RangeEntry, RangeError, RangeIndex, RangeTerm,
+};
 
 use std::path::Path;
 
@@ -789,6 +793,26 @@ impl PrimaryIndex {
             }
         }
         Ok(None)
+    }
+
+    /// Visits each immutable key and its document identity/tombstone flag.
+    pub fn for_each(
+        &self,
+        mut visit: impl FnMut(&[u8], u64, bool) -> Result<(), PrimaryError>,
+    ) -> Result<(), PrimaryError> {
+        let payload = self.payload()?;
+        for index in 0..self.slot_count {
+            let slot = checked_slice(
+                payload,
+                self.slot_offset + index * IMMUTABLE_SLOT_LEN,
+                IMMUTABLE_SLOT_LEN,
+            )?;
+            let flags = read_u16(slot, 30)?;
+            if flags != 0 {
+                visit(self.key(payload, slot)?, read_u64(slot, 8)?, flags & 2 != 0)?;
+            }
+        }
+        Ok(())
     }
 
     fn key<'a>(&self, payload: &'a [u8], slot: &[u8]) -> Result<&'a [u8], PrimaryError> {

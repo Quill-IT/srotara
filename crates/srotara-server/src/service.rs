@@ -20,7 +20,7 @@ use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_engine::{
     Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput, PrimaryKey,
 };
-use srotara_query::{Expression, QueryValue};
+use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
 use tokio::sync::watch;
 use tonic::{Code, Request, Response, Status};
 use tracing::info;
@@ -160,6 +160,9 @@ impl LifecycleService for ServiceState {
                     "bulk-ingestion-v1".to_owned(),
                     "cache-async-v1".to_owned(),
                     "query-equality-boolean-v1".to_owned(),
+                    "query-range-residual-v1".to_owned(),
+                    "query-pagination-v1".to_owned(),
+                    "ttl-cleanup-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
                 durability_mode: "CACHE_ASYNC".to_owned(),
@@ -416,6 +419,7 @@ impl CollectionService for ServiceState {
                     .degraded_reason
                     .or(status.degraded_reason)
                     .unwrap_or_default(),
+                expired_documents_cleaned: storage.expired_documents_cleaned,
                 request_id: request_id.clone(),
             },
             &request_id,
@@ -762,9 +766,16 @@ impl QueryService for ServiceState {
         let collection = request.collection;
         let projection = request.fields;
         let include_explain = request.explain;
+        let cursor = (!request.cursor.is_empty()).then_some(request.cursor);
         let result = self
             .engine_call(&request_id, move |engine| {
-                engine.query(&collection, &expression, &projection, limit)
+                engine.query_page(
+                    &collection,
+                    &expression,
+                    &projection,
+                    limit,
+                    cursor.as_deref(),
+                )
             })
             .await?;
         let explain = include_explain.then_some(api::QueryExplain {
@@ -785,6 +796,7 @@ impl QueryService for ServiceState {
                     .collect(),
                 explain,
                 request_id: request_id.clone(),
+                next_cursor: result.next_cursor.unwrap_or_default(),
             },
             &request_id,
         ))
@@ -798,6 +810,28 @@ fn query_expression(input: Option<api::QueryExpression>) -> Result<Expression, &
     Ok(match node {
         api::query_expression::Node::Equals(predicate) => Expression::Equals {
             field: predicate.field,
+            value: query_value(predicate.value)?,
+        },
+        api::query_expression::Node::Range(predicate) => Expression::Range {
+            field: predicate.field,
+            lower: query_bound(predicate.lower)?,
+            upper: query_bound(predicate.upper)?,
+        },
+        api::query_expression::Node::Residual(predicate) => Expression::Residual {
+            field: predicate.field,
+            operator: match api::ComparisonOperator::try_from(predicate.operator)
+                .map_err(|_| "residual comparison operator is invalid")?
+            {
+                api::ComparisonOperator::Eq => ComparisonOperator::Eq,
+                api::ComparisonOperator::Ne => ComparisonOperator::Ne,
+                api::ComparisonOperator::Lt => ComparisonOperator::Lt,
+                api::ComparisonOperator::Le => ComparisonOperator::Le,
+                api::ComparisonOperator::Gt => ComparisonOperator::Gt,
+                api::ComparisonOperator::Ge => ComparisonOperator::Ge,
+                api::ComparisonOperator::Unspecified => {
+                    return Err("residual comparison operator is required");
+                }
+            },
             value: query_value(predicate.value)?,
         },
         api::query_expression::Node::And(group) => Expression::And(
@@ -818,6 +852,17 @@ fn query_expression(input: Option<api::QueryExpression>) -> Result<Expression, &
             Expression::Not(Box::new(query_expression(group.child.map(|child| *child))?))
         }
     })
+}
+
+fn query_bound(input: Option<api::QueryBound>) -> Result<Option<QueryBound>, &'static str> {
+    input
+        .map(|bound| {
+            Ok(QueryBound {
+                value: query_value(bound.value)?,
+                inclusive: bound.inclusive,
+            })
+        })
+        .transpose()
 }
 
 fn query_value(input: Option<api::FieldValue>) -> Result<QueryValue, &'static str> {
@@ -1047,6 +1092,12 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
             "document schema validation failed",
             false,
         ),
+        EngineError::CursorInvalid => (
+            Code::InvalidArgument,
+            api::ErrorCode::CursorInvalid,
+            "query cursor is invalid",
+            false,
+        ),
         EngineError::TypeMismatch(_) => (
             Code::InvalidArgument,
             api::ErrorCode::TypeMismatch,
@@ -1073,6 +1124,7 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
         ),
         EngineError::Primary(_)
         | EngineError::Equality(_)
+        | EngineError::Range(_)
         | EngineError::Recovery(_)
         | EngineError::Record(_)
         | EngineError::RecordSegment(_) => (

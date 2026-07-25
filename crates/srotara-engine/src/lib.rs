@@ -7,20 +7,24 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
 use srotara_catalog::{
-    Cardinality, Catalog, CatalogError, CollectionDescriptor, DocumentOverride, NormalizedField,
-    ValueType,
+    Cardinality, Catalog, CatalogError, CollectionDescriptor, DocumentOverride, IndexType,
+    NormalizedField, ValueType,
 };
 use srotara_index::{
     DocumentTable, DocumentTableBuilder, DocumentTableEntry, EqualityBuilder, EqualityError,
     EqualityIndex, EqualityTerm, ImmutablePrimaryBuilder, MutableDocumentDelta,
-    MutableEqualityDelta, MutablePrimaryDelta, PrimaryEntry, PrimaryError, PrimaryIndex,
-    PrimaryRecordRef,
+    MutableEqualityDelta, MutablePrimaryDelta, MutableRangeDelta, PrimaryEntry, PrimaryError,
+    PrimaryIndex, PrimaryRecordRef, RangeBound, RangeBuilder, RangeEntry, RangeError, RangeIndex,
+    RangeTerm,
 };
-use srotara_query::{Expression, MAX_QUERY_LIMIT, QueryModelError, QueryValue};
+use srotara_query::{
+    ComparisonOperator, Expression, MAX_QUERY_LIMIT, QueryBound, QueryModelError, QueryValue,
+};
 use srotara_storage::{
     MutationFrame, MutationOperation, RecordCardinality, RecordError, RecordField, RecordMetadata,
     RecordSegment, RecordSegmentBuilder, RecordSegmentError, RecordValue, RecordValueType,
@@ -140,6 +144,8 @@ pub struct QueryResult {
     pub documents: Vec<Document>,
     /// Execution counters.
     pub explain: QueryExplain,
+    /// Best-effort continuation cursor bound to collection, schema, and query.
+    pub next_cursor: Option<String>,
 }
 
 /// Per-collection storage status.
@@ -159,6 +165,8 @@ pub struct CollectionStorageStatus {
     pub mapped_bytes: u64,
     /// Degraded write reason.
     pub degraded_reason: Option<String>,
+    /// Expired records physically tombstoned by bounded cleanup.
+    pub expired_documents_cleaned: u64,
 }
 
 /// Document engine error.
@@ -191,9 +199,15 @@ pub enum EngineError {
     /// Exact secondary structure is corrupt or unavailable.
     #[error(transparent)]
     Equality(#[from] EqualityError),
+    /// Ordered secondary structure is corrupt or unavailable.
+    #[error(transparent)]
+    Range(#[from] RangeError),
     /// Query expression is invalid or exceeds a resource ceiling.
     #[error(transparent)]
     Query(#[from] QueryModelError),
+    /// Pagination cursor is malformed, corrupt, or belongs to another query.
+    #[error("invalid query cursor")]
+    CursorInvalid,
     /// Recovery structure is corrupt or unavailable.
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
@@ -234,6 +248,8 @@ struct CollectionStore {
     durable_sequence: AtomicU64,
     live_documents: AtomicU64,
     monotonic_wall_micros: AtomicI64,
+    last_expiration_cleanup_micros: AtomicI64,
+    expired_documents_cleaned: AtomicU64,
     degraded_reason: Mutex<Option<String>>,
 }
 
@@ -243,6 +259,7 @@ struct CollectionState {
     primary: MutablePrimaryDelta,
     current_documents: MutableDocumentDelta,
     equality: Option<MutableEqualityDelta>,
+    range: Option<MutableRangeDelta>,
     sealed: Vec<SealedGeneration>,
 }
 
@@ -252,6 +269,7 @@ struct SealedGeneration {
     documents: DocumentTable,
     records: RecordSegment,
     equality: Option<EqualityIndex>,
+    range: Option<RangeIndex>,
 }
 
 #[derive(Debug)]
@@ -273,6 +291,13 @@ enum ResolvedEntry {
 #[derive(Clone, Debug)]
 enum CompiledExpression {
     Equals(EqualityTerm),
+    Range(RangeTerm),
+    Residual {
+        field_id: u16,
+        value_type: RecordValueType,
+        operator: ComparisonOperator,
+        value: RecordValue,
+    },
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
@@ -314,7 +339,7 @@ impl DocumentEngine {
                                 .map_err(|_| EngineError::Poisoned)?
                                 .insert(descriptor.collection_id, Arc::new(store));
                         }
-                        Err(EngineError::Equality(_)) => {
+                        Err(EngineError::Equality(_) | EngineError::Range(_)) => {
                             // Keep the process available while the affected collection remains
                             // fail-closed. A later request re-opens it and receives DATA_LOSS.
                         }
@@ -400,6 +425,11 @@ impl DocumentEngine {
             .collect::<Vec<_>>();
         let mut first_error = None;
         for store in stores {
+            if let Err(error) = store.cleanup_expired(1_024)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
             if let Err(error) = store.flush() {
                 if first_error.is_none() {
                     first_error = Some(error);
@@ -427,7 +457,24 @@ impl DocumentEngine {
             return Err(EngineError::Schema("query limit is invalid"));
         }
         self.collection(collection)?
-            .query(expression, projection, limit)
+            .query(expression, projection, limit, None)
+    }
+
+    /// Executes one deterministic document-ID page after an optional bound cursor.
+    pub fn query_page(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.collection(collection)?
+            .query(expression, projection, limit, cursor)
     }
 
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
@@ -477,7 +524,14 @@ impl CollectionStore {
         let generation = generations.last().copied().unwrap_or(1);
         // A sealed output is committed only when the following recovery generation exists.
         // Therefore files bearing the current recovery generation are safely rebuildable orphans.
-        for kind in ["records", "primary", "documents", "dictionary", "postings"] {
+        for kind in [
+            "records",
+            "primary",
+            "documents",
+            "dictionary",
+            "postings",
+            "range",
+        ] {
             let orphan = immutable_path(&directory, kind, generation);
             if orphan.exists() {
                 fs::remove_file(orphan)?;
@@ -489,18 +543,21 @@ impl CollectionStore {
             .fields
             .iter()
             .any(|field| !field.key && field.index.is_some());
+        let has_range_indexes = descriptor.schema.fields.iter().any(is_range_indexed);
         for sealed_generation in 1..generation {
             let record_path = immutable_path(&directory, "records", sealed_generation);
             let primary_path = immutable_path(&directory, "primary", sealed_generation);
             let document_path = immutable_path(&directory, "documents", sealed_generation);
             let dictionary_path = immutable_path(&directory, "dictionary", sealed_generation);
             let posting_path = immutable_path(&directory, "postings", sealed_generation);
+            let range_path = immutable_path(&directory, "range", sealed_generation);
             let present = [
                 record_path.exists(),
                 primary_path.exists(),
                 document_path.exists(),
                 !has_equality_indexes || dictionary_path.exists(),
                 !has_equality_indexes || posting_path.exists(),
+                !has_range_indexes || range_path.exists(),
             ];
             if present.iter().any(|value| *value) && !present.iter().all(|value| *value) {
                 return Err(EngineError::Primary(PrimaryError::Corrupt(
@@ -514,6 +571,11 @@ impl CollectionStore {
                     records: RecordSegment::open(&record_path)?,
                     equality: if has_equality_indexes {
                         Some(EqualityIndex::open(&dictionary_path, &posting_path)?)
+                    } else {
+                        None
+                    },
+                    range: if has_range_indexes {
+                        Some(RangeIndex::open(&range_path)?)
                     } else {
                         None
                     },
@@ -559,6 +621,20 @@ impl CollectionStore {
         } else {
             None
         };
+        let mut range = if has_range_indexes {
+            Some(MutableRangeDelta::create(
+                &directory.join(format!(
+                    "range-delta-g{generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                collection_id,
+                descriptor.schema.version,
+                generation,
+                config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
         let mut current_documents = MutableDocumentDelta::create(
             &directory.join(format!(
                 "document-delta-g{generation:020}-r{}.srt",
@@ -570,6 +646,7 @@ impl CollectionStore {
             (config.primary_delta_bytes / 4).max(64 * 1024),
         )?;
         let mut live_delta = 0_i64;
+        let mut active_ranges = HashMap::<u64, Vec<RangeEntry>>::new();
         log.replay(|frame| {
             let metadata = parse_record(frame.record)?.metadata();
             let existing = primary
@@ -621,6 +698,32 @@ impl CollectionStore {
                     .add_document(&terms, frame.document_id)
                     .map_err(|_| RecoveryError::Corrupt("equality recovery apply"))?;
             }
+            if frame.operation == MutationOperation::Put
+                && let Some(delta) = range.as_mut()
+            {
+                let entries = record_range_entries(
+                    &descriptor,
+                    parse_record(frame.record)?,
+                    frame.document_id,
+                )
+                .map_err(|_| RecoveryError::Corrupt("range recovery entries"))?;
+                if let Some(previous) = active_ranges.insert(frame.document_id, entries.clone()) {
+                    delta
+                        .remove_document(&previous)
+                        .map_err(|_| RecoveryError::Corrupt("range recovery removal"))?;
+                }
+                delta
+                    .add_document(&entries)
+                    .map_err(|_| RecoveryError::Corrupt("range recovery apply"))?;
+            }
+            if frame.operation == MutationOperation::Delete
+                && let Some(delta) = range.as_mut()
+                && let Some(previous) = active_ranges.remove(&frame.document_id)
+            {
+                delta
+                    .remove_document(&previous)
+                    .map_err(|_| RecoveryError::Corrupt("range recovery removal"))?;
+            }
             if frame.operation == MutationOperation::Put {
                 live_delta = live_delta.saturating_add(1);
             }
@@ -629,6 +732,9 @@ impl CollectionStore {
         primary.flush()?;
         current_documents.flush()?;
         if let Some(delta) = &equality {
+            delta.flush()?;
+        }
+        if let Some(delta) = &range {
             delta.flush()?;
         }
         let maximum_document_id = sealed
@@ -658,6 +764,7 @@ impl CollectionStore {
                 primary,
                 current_documents,
                 equality,
+                range,
                 sealed,
             }),
             next_document_id: AtomicU64::new(maximum_document_id.saturating_add(1).max(1)),
@@ -665,6 +772,8 @@ impl CollectionStore {
             durable_sequence: AtomicU64::new(recovered_sequence),
             live_documents: AtomicU64::new(live),
             monotonic_wall_micros: AtomicI64::new(Utc::now().timestamp_micros()),
+            last_expiration_cleanup_micros: AtomicI64::new(0),
+            expired_documents_cleaned: AtomicU64::new(0),
             degraded_reason: Mutex::new(None),
         })
     }
@@ -680,6 +789,12 @@ impl CollectionStore {
         self.ensure_writable()?;
         let existing = state.resolve(&prepared.key)?;
         let existing_metadata = existing.map(|entry| state.metadata(entry)).transpose()?;
+        let previous_range_entries = match (existing, existing_metadata) {
+            (Some(entry), Some(metadata)) if !metadata.tombstone => {
+                record_range_entries(&self.descriptor, state.record(entry)?, metadata.document_id)?
+            }
+            _ => Vec::new(),
+        };
         let document_id = existing_metadata.map_or_else(
             || self.next_document_id.fetch_add(1, Ordering::AcqRel),
             |metadata| metadata.document_id,
@@ -705,11 +820,14 @@ impl CollectionStore {
             ));
         }
         let equality_terms = record_equality_terms(&self.descriptor, parse_record(&record)?)?;
+        let range_entries =
+            record_range_entries(&self.descriptor, parse_record(&record)?, document_id)?;
         self.ensure_capacity(
             &mut state,
             &prepared.key,
             record.len(),
             &equality_terms,
+            (&previous_range_entries, &range_entries),
             document_id,
         )?;
         let location = state.log.append(MutationFrame {
@@ -742,6 +860,10 @@ impl CollectionStore {
         if let Some(delta) = state.equality.as_mut() {
             delta.add_document(&equality_terms, document_id)?;
         }
+        if let Some(delta) = state.range.as_mut() {
+            delta.remove_document(&previous_range_entries)?;
+            delta.add_document(&range_entries)?;
+        }
         self.visible_sequence
             .store(commit_sequence, Ordering::Release);
         let _ = state.log.flush_async();
@@ -762,8 +884,19 @@ impl CollectionStore {
         expression: &Expression,
         projection: &[String],
         limit: usize,
+        cursor: Option<&str>,
     ) -> Result<QueryResult, EngineError> {
         let compiled = compile_expression(&self.descriptor, expression)?;
+        if !expression_has_index_anchor(&compiled) || expression_has_negated_residual(&compiled) {
+            return Err(EngineError::Schema(
+                "query requires a positive indexed equality or range anchor",
+            ));
+        }
+        let fingerprint = query_fingerprint(&self.descriptor, expression, projection);
+        let after_document_id = cursor
+            .map(|value| decode_cursor(&self.descriptor, fingerprint, value))
+            .transpose()?
+            .unwrap_or(0);
         let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
         let now = self.now_micros();
         let visible = self.visible_sequence.load(Ordering::Acquire);
@@ -785,7 +918,8 @@ impl CollectionStore {
                         .try_into()
                         .unwrap_or(u64::MAX),
                 ),
-            plan: "exact-postings -> boolean-set -> newest-primary-validation".to_owned(),
+            plan: "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation"
+                .to_owned(),
             ..QueryExplain::default()
         };
         let mut candidates = BTreeSet::new();
@@ -801,6 +935,7 @@ impl CollectionStore {
             candidates.extend(evaluate_immutable_expression(
                 &compiled,
                 index,
+                sealed.range.as_ref(),
                 &universe,
                 &mut explain,
             )?);
@@ -824,6 +959,7 @@ impl CollectionStore {
             candidates.extend(evaluate_mutable_expression(
                 &compiled,
                 delta,
+                state.range.as_ref(),
                 &mutable_universe,
             )?);
         }
@@ -834,6 +970,9 @@ impl CollectionStore {
 
         let mut documents = Vec::with_capacity(limit.min(candidates.len()));
         for document_id in candidates {
+            if document_id <= after_document_id {
+                continue;
+            }
             if documents.len() == limit {
                 break;
             }
@@ -869,7 +1008,15 @@ impl CollectionStore {
             });
         }
         explain.returned_documents = u64::try_from(documents.len()).unwrap_or(u64::MAX);
-        Ok(QueryResult { documents, explain })
+        let next_cursor = (documents.len() == limit)
+            .then(|| documents.last().map(|value| value.metadata.document_id))
+            .flatten()
+            .map(|document_id| encode_cursor(&self.descriptor, fingerprint, document_id));
+        Ok(QueryResult {
+            documents,
+            explain,
+            next_cursor,
+        })
     }
 
     fn get_internal(
@@ -909,6 +1056,14 @@ impl CollectionStore {
     }
 
     fn delete(&self, key: &[u8]) -> Result<Option<DocumentMetadata>, EngineError> {
+        self.delete_internal(key, false)
+    }
+
+    fn delete_internal(
+        &self,
+        key: &[u8],
+        allow_expired: bool,
+    ) -> Result<Option<DocumentMetadata>, EngineError> {
         let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
         self.ensure_writable()?;
         let Some(existing) = state.resolve(key)? else {
@@ -916,12 +1071,18 @@ impl CollectionStore {
         };
         let existing_metadata = state.metadata(existing)?;
         if existing_metadata.tombstone
-            || existing_metadata
-                .effective_expiration_utc_micros
-                .is_some_and(|expiration| self.now_micros() >= expiration)
+            || (!allow_expired
+                && existing_metadata
+                    .effective_expiration_utc_micros
+                    .is_some_and(|expiration| self.now_micros() >= expiration))
         {
             return Ok(None);
         }
+        let previous_range_entries = record_range_entries(
+            &self.descriptor,
+            state.record(existing)?,
+            existing_metadata.document_id,
+        )?;
         let commit_sequence = self
             .visible_sequence
             .load(Ordering::Acquire)
@@ -941,6 +1102,7 @@ impl CollectionStore {
             key,
             record.len(),
             &[],
+            (&previous_range_entries, &[]),
             existing_metadata.document_id,
         )?;
         let location = state.log.append(MutationFrame {
@@ -970,6 +1132,9 @@ impl CollectionStore {
             document_id: existing_metadata.document_id,
             record: record_reference,
         })?;
+        if let Some(delta) = state.range.as_mut() {
+            delta.remove_document(&previous_range_entries)?;
+        }
         self.visible_sequence
             .store(commit_sequence, Ordering::Release);
         let _ = state.log.flush_async();
@@ -983,6 +1148,62 @@ impl CollectionStore {
             durable_sequence: self.durable_sequence.load(Ordering::Acquire),
             replaced: true,
         }))
+    }
+
+    fn cleanup_expired(&self, limit: usize) -> Result<(), EngineError> {
+        if limit == 0
+            || (self.descriptor.expiration.default_ttl_seconds.is_none()
+                && self.descriptor.expiration.document_override == DocumentOverride::Deny)
+        {
+            return Ok(());
+        }
+        let now = self.now_micros();
+        let prior = self.last_expiration_cleanup_micros.load(Ordering::Acquire);
+        if now.saturating_sub(prior) < 1_000_000
+            || self
+                .last_expiration_cleanup_micros
+                .compare_exchange(prior, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Ok(());
+        }
+        let mut keys = Vec::with_capacity(limit);
+        {
+            let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+            let mut seen = HashSet::new();
+            state.primary.for_each(|key, _| {
+                if keys.len() < limit
+                    && seen.insert(key.to_vec())
+                    && current_key_expired(&state, key, now)?
+                {
+                    keys.push(key.to_vec());
+                }
+                Ok(())
+            })?;
+            for generation in state.sealed.iter().rev() {
+                if keys.len() == limit {
+                    break;
+                }
+                generation.primary.for_each(|key, _, _| {
+                    if keys.len() < limit
+                        && seen.insert(key.to_vec())
+                        && current_key_expired(&state, key, now)?
+                    {
+                        keys.push(key.to_vec());
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let mut cleaned = 0_u64;
+        for key in keys {
+            if self.delete_internal(&key, true)?.is_some() {
+                cleaned = cleaned.saturating_add(1);
+            }
+        }
+        self.expired_documents_cleaned
+            .fetch_add(cleaned, Ordering::Relaxed);
+        Ok(())
     }
 
     fn flush(&self) -> Result<(), EngineError> {
@@ -1007,7 +1228,12 @@ impl CollectionStore {
                 .equality
                 .as_ref()
                 .map_or(Ok(()), MutableEqualityDelta::flush)
-                .map_err(|_| RecoveryError::Corrupt("equality flush"))
+                .map_err(|_| RecoveryError::Corrupt("equality flush"))?;
+            state
+                .range
+                .as_ref()
+                .map_or(Ok(()), MutableRangeDelta::flush)
+                .map_err(|_| RecoveryError::Corrupt("range flush"))
         }) {
             *self
                 .degraded_reason
@@ -1028,6 +1254,7 @@ impl CollectionStore {
         key: &[u8],
         record_length: usize,
         equality_terms: &[EqualityTerm],
+        range_changes: (&[RangeEntry], &[RangeEntry]),
         document_id: u64,
     ) -> Result<(), EngineError> {
         if state.log.can_append(key.len(), record_length)
@@ -1037,6 +1264,10 @@ impl CollectionStore {
                 .equality
                 .as_ref()
                 .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+            && state
+                .range
+                .as_ref()
+                .is_none_or(|delta| delta.can_change(range_changes.0, range_changes.1).is_ok())
         {
             return Ok(());
         }
@@ -1048,6 +1279,10 @@ impl CollectionStore {
                 .equality
                 .as_ref()
                 .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+            && state
+                .range
+                .as_ref()
+                .is_none_or(|delta| delta.can_change(range_changes.0, range_changes.1).is_ok())
         {
             Ok(())
         } else {
@@ -1067,6 +1302,9 @@ impl CollectionStore {
         state.primary.flush()?;
         state.current_documents.flush()?;
         if let Some(delta) = &state.equality {
+            delta.flush()?;
+        }
+        if let Some(delta) = &state.range {
             delta.flush()?;
         }
         let generation = state.log.generation();
@@ -1095,18 +1333,21 @@ impl CollectionStore {
         let document_path = immutable_path(&self.directory, "documents", generation);
         let dictionary_path = immutable_path(&self.directory, "dictionary", generation);
         let posting_path = immutable_path(&self.directory, "postings", generation);
+        let range_path = immutable_path(&self.directory, "range", generation);
         let has_equality_indexes = self
             .descriptor
             .schema
             .fields
             .iter()
             .any(|field| !field.key && field.index.is_some());
+        let has_range_indexes = self.descriptor.schema.fields.iter().any(is_range_indexed);
         for path in [
             &record_path,
             &primary_path,
             &document_path,
             &dictionary_path,
             &posting_path,
+            &range_path,
         ] {
             if path.exists() {
                 fs::remove_file(path)?;
@@ -1134,6 +1375,7 @@ impl CollectionStore {
         )?;
         let mut build_failed = false;
         let mut equality = has_equality_indexes.then(EqualityBuilder::default);
+        let mut range = has_range_indexes.then(RangeBuilder::default);
         state.log.replay(|frame| {
             let location = match records.append(frame.record) {
                 Ok(value) => value,
@@ -1170,6 +1412,15 @@ impl CollectionStore {
                         )
                         .map_err(|_| RecoveryError::Corrupt("equality seal build"))?;
                     }
+                    if let Some(builder) = range.as_mut() {
+                        for entry in record_range_entries(&self.descriptor, view, frame.document_id)
+                            .map_err(|_| RecoveryError::Corrupt("range seal entries"))?
+                        {
+                            builder
+                                .add(entry)
+                                .map_err(|_| RecoveryError::Corrupt("range seal build"))?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1204,6 +1455,18 @@ impl CollectionStore {
                     .publish(
                         &dictionary_path,
                         &posting_path,
+                        *self.descriptor.collection_id.as_bytes(),
+                        self.descriptor.schema.version,
+                        generation,
+                    )
+                    .map(|(_, index)| index)
+            })
+            .transpose()?;
+        let range = range
+            .map(|builder| {
+                builder
+                    .publish(
+                        &range_path,
                         *self.descriptor.collection_id.as_bytes(),
                         self.descriptor.schema.version,
                         generation,
@@ -1258,16 +1521,32 @@ impl CollectionStore {
         } else {
             None
         };
+        let next_range = if has_range_indexes {
+            Some(MutableRangeDelta::create(
+                &self.directory.join(format!(
+                    "range-delta-g{next_generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                next_generation,
+                self.config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
         state.sealed.push(SealedGeneration {
             primary,
             documents,
             records,
             equality,
+            range,
         });
         state.log = next_log;
         state.primary = next_delta;
         state.current_documents = next_documents;
         state.equality = next_equality;
+        state.range = next_range;
         self.durable_sequence
             .store(maximum_sequence, Ordering::Release);
         Ok(())
@@ -1288,6 +1567,7 @@ impl CollectionStore {
             ),
             live_documents: self.live_documents.load(Ordering::Relaxed),
             mapped_bytes: mapped_bytes(&state),
+            expired_documents_cleaned: self.expired_documents_cleaned.load(Ordering::Relaxed),
             degraded_reason: self
                 .degraded_reason
                 .lock()
@@ -1414,6 +1694,65 @@ fn immutable_path(directory: &Path, kind: &str, generation: u64) -> PathBuf {
     directory.join(format!("{kind}-g{generation:020}.srt"))
 }
 
+fn query_fingerprint(
+    descriptor: &CollectionDescriptor,
+    expression: &Expression,
+    projection: &[String],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"srotara-query-v1");
+    digest.update(descriptor.collection_id.as_bytes());
+    digest.update(descriptor.schema.version.to_le_bytes());
+    digest.update(format!("{expression:?}").as_bytes());
+    for field in projection {
+        digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+fn encode_cursor(
+    descriptor: &CollectionDescriptor,
+    fingerprint: [u8; 32],
+    document_id: u64,
+) -> String {
+    let mut bytes = [0_u8; 100];
+    bytes[0..8].copy_from_slice(b"SRTRCUR1");
+    bytes[8..24].copy_from_slice(descriptor.collection_id.as_bytes());
+    bytes[24..28].copy_from_slice(&descriptor.schema.version.to_le_bytes());
+    bytes[28..60].copy_from_slice(&fingerprint);
+    bytes[60..68].copy_from_slice(&document_id.to_le_bytes());
+    let checksum = Sha256::digest(&bytes[0..68]);
+    bytes[68..100].copy_from_slice(&checksum);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_cursor(
+    descriptor: &CollectionDescriptor,
+    fingerprint: [u8; 32],
+    cursor: &str,
+) -> Result<u64, EngineError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| EngineError::CursorInvalid)?;
+    if bytes.len() != 100
+        || &bytes[0..8] != b"SRTRCUR1"
+        || &bytes[8..24] != descriptor.collection_id.as_bytes()
+        || bytes[24..28] != descriptor.schema.version.to_le_bytes()
+        || bytes[28..60] != fingerprint
+        || &bytes[68..100] != Sha256::digest(&bytes[0..68]).as_slice()
+    {
+        return Err(EngineError::CursorInvalid);
+    }
+    let mut document_id = [0_u8; 8];
+    document_id.copy_from_slice(&bytes[60..68]);
+    let document_id = u64::from_le_bytes(document_id);
+    if document_id == 0 {
+        return Err(EngineError::CursorInvalid);
+    }
+    Ok(document_id)
+}
+
 fn recovery_generations(directory: &Path) -> Result<Vec<u64>, EngineError> {
     let mut generations = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -1512,6 +1851,12 @@ fn mapped_bytes(state: &CollectionState) -> u64 {
                 .equality
                 .as_ref()
                 .map_or(0, MutableEqualityDelta::mapped_bytes),
+        )
+        .saturating_add(
+            state
+                .range
+                .as_ref()
+                .map_or(0, MutableRangeDelta::mapped_bytes),
         );
     let sealed = state.sealed.iter().fold(0_usize, |total, value| {
         total
@@ -1524,8 +1869,29 @@ fn mapped_bytes(state: &CollectionState) -> u64 {
                     .as_ref()
                     .map_or(0, EqualityIndex::mapped_bytes),
             )
+            .saturating_add(value.range.as_ref().map_or(0, RangeIndex::mapped_bytes))
     });
     u64::try_from(mutable.saturating_add(sealed)).unwrap_or(u64::MAX)
+}
+
+fn current_key_expired(
+    state: &CollectionState,
+    key: &[u8],
+    now: i64,
+) -> Result<bool, PrimaryError> {
+    let Some(entry) = state
+        .resolve(key)
+        .map_err(|_| PrimaryError::Corrupt("expiration resolve"))?
+    else {
+        return Ok(false);
+    };
+    let metadata = state
+        .metadata(entry)
+        .map_err(|_| PrimaryError::Corrupt("expiration metadata"))?;
+    Ok(!metadata.tombstone
+        && metadata
+            .effective_expiration_utc_micros
+            .is_some_and(|expiration| now >= expiration))
 }
 
 fn add_record_equality_terms(
@@ -1636,6 +2002,90 @@ fn canonical_float_bits(value: f64) -> u64 {
     }
 }
 
+fn is_range_indexed(field: &NormalizedField) -> bool {
+    matches!(
+        field.index,
+        Some(IndexType::Numeric | IndexType::Date | IndexType::Timestamp)
+    )
+}
+
+fn record_range_entries(
+    descriptor: &CollectionDescriptor,
+    record: RecordView<'_>,
+    document_id: u64,
+) -> Result<Vec<RangeEntry>, EngineError> {
+    let mut entries = Vec::new();
+    for field in descriptor
+        .schema
+        .fields
+        .iter()
+        .filter(|field| is_range_indexed(field))
+    {
+        let decoded = record
+            .field(field.field_id)?
+            .ok_or(EngineError::Schema("stored range field missing"))?
+            .decode()?;
+        for key in sortable_record_values(decoded)? {
+            entries.push(RangeEntry {
+                field_id: field.field_id,
+                value_type: record_type(field.value_type) as u8,
+                key,
+                document_id,
+            });
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    Ok(entries)
+}
+
+fn sortable_record_values(value: RecordValue) -> Result<Vec<Vec<u8>>, EngineError> {
+    let signed64 = |value: i64| (value as u64 ^ (1_u64 << 63)).to_be_bytes().to_vec();
+    let signed32 = |value: i32| (value as u32 ^ (1_u32 << 31)).to_be_bytes().to_vec();
+    let signed128 = |value: i128| (value as u128 ^ (1_u128 << 127)).to_be_bytes().to_vec();
+    let float = |value: f64| -> Result<Vec<u8>, EngineError> {
+        if value.is_nan() {
+            return Err(EngineError::Schema("NaN cannot be range indexed"));
+        }
+        let value = if value == 0.0 { 0.0 } else { value };
+        let bits = value.to_bits();
+        let ordered = if bits & (1_u64 << 63) == 0 {
+            bits ^ (1_u64 << 63)
+        } else {
+            !bits
+        };
+        Ok(ordered.to_be_bytes().to_vec())
+    };
+    Ok(match value {
+        RecordValue::Null => Vec::new(),
+        RecordValue::Int64(value) | RecordValue::Timestamp(value) => vec![signed64(value)],
+        RecordValue::Float64(value) => vec![float(value)?],
+        RecordValue::Decimal(value) => vec![signed128(value)],
+        RecordValue::Date(value) => vec![signed32(value)],
+        RecordValue::Int64Array(values) | RecordValue::TimestampArray(values) => {
+            values.into_iter().map(signed64).collect()
+        }
+        RecordValue::Float64Array(values) => values
+            .into_iter()
+            .map(float)
+            .collect::<Result<Vec<_>, _>>()?,
+        RecordValue::DecimalArray(values) => values.into_iter().map(signed128).collect(),
+        RecordValue::DateArray(values) => values.into_iter().map(signed32).collect(),
+        _ => return Err(EngineError::Schema("field type is not range indexable")),
+    })
+}
+
+fn sortable_query_value(
+    field: &NormalizedField,
+    value: &QueryValue,
+) -> Result<Vec<u8>, EngineError> {
+    let record = query_record_value(field, value)?;
+    sortable_record_values(record)?
+        .into_iter()
+        .next()
+        .ok_or(EngineError::Schema("null is not a valid range boundary"))
+}
+
 fn align8(value: usize) -> Option<usize> {
     value.checked_add(7).map(|candidate| candidate & !7)
 }
@@ -1665,6 +2115,63 @@ fn compile_expression(
                 .pop()
                 .ok_or(EngineError::Schema("query equality value missing"))?;
             CompiledExpression::Equals(term)
+        }
+        Expression::Range {
+            field,
+            lower,
+            upper,
+        } => {
+            let schema_field = descriptor
+                .schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == *field)
+                .ok_or(EngineError::Schema("query field not found"))?;
+            if !is_range_indexed(schema_field) {
+                return Err(EngineError::Schema("query field is not range indexed"));
+            }
+            let convert = |bound: &QueryBound| {
+                sortable_query_value(schema_field, &bound.value).map(|key| RangeBound {
+                    key,
+                    inclusive: bound.inclusive,
+                })
+            };
+            let term = RangeTerm {
+                field_id: schema_field.field_id,
+                value_type: record_type(schema_field.value_type) as u8,
+                lower: lower.as_ref().map(convert).transpose()?,
+                upper: upper.as_ref().map(convert).transpose()?,
+            };
+            if matches!(
+                (&term.lower, &term.upper),
+                (Some(lower), Some(upper)) if lower.key > upper.key
+            ) {
+                return Err(EngineError::Schema("range lower bound exceeds upper bound"));
+            }
+            CompiledExpression::Range(term)
+        }
+        Expression::Residual {
+            field,
+            operator,
+            value,
+        } => {
+            let schema_field = descriptor
+                .schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == *field)
+                .ok_or(EngineError::Schema("query field not found"))?;
+            if schema_field.key {
+                return Err(EngineError::Schema(
+                    "key residual predicates are unsupported",
+                ));
+            }
+            CompiledExpression::Residual {
+                field_id: schema_field.field_id,
+                value_type: record_type(schema_field.value_type),
+                operator: *operator,
+                value: query_record_value(schema_field, value)?,
+            }
         }
         Expression::And(children) => CompiledExpression::And(
             children
@@ -1719,11 +2226,45 @@ fn query_record_value(
 
 fn expression_contains_not(expression: &CompiledExpression) -> bool {
     match expression {
-        CompiledExpression::Equals(_) => false,
+        CompiledExpression::Equals(_) | CompiledExpression::Range(_) => false,
+        CompiledExpression::Residual { .. } => true,
         CompiledExpression::And(children) | CompiledExpression::Or(children) => {
             children.iter().any(expression_contains_not)
         }
         CompiledExpression::Not(_) => true,
+    }
+}
+
+fn expression_has_index_anchor(expression: &CompiledExpression) -> bool {
+    match expression {
+        CompiledExpression::Equals(_) | CompiledExpression::Range(_) => true,
+        CompiledExpression::Residual { .. } => false,
+        CompiledExpression::And(children) => children.iter().any(expression_has_index_anchor),
+        CompiledExpression::Or(children) => children.iter().all(expression_has_index_anchor),
+        CompiledExpression::Not(child) => !expression_contains_residual(child),
+    }
+}
+
+fn expression_contains_residual(expression: &CompiledExpression) -> bool {
+    match expression {
+        CompiledExpression::Residual { .. } => true,
+        CompiledExpression::Equals(_) | CompiledExpression::Range(_) => false,
+        CompiledExpression::And(children) | CompiledExpression::Or(children) => {
+            children.iter().any(expression_contains_residual)
+        }
+        CompiledExpression::Not(child) => expression_contains_residual(child),
+    }
+}
+
+fn expression_has_negated_residual(expression: &CompiledExpression) -> bool {
+    match expression {
+        CompiledExpression::Not(child) => expression_contains_residual(child),
+        CompiledExpression::And(children) | CompiledExpression::Or(children) => {
+            children.iter().any(expression_has_negated_residual)
+        }
+        CompiledExpression::Equals(_)
+        | CompiledExpression::Range(_)
+        | CompiledExpression::Residual { .. } => false,
     }
 }
 
@@ -1746,6 +2287,7 @@ fn sealed_universe(sealed: &SealedGeneration) -> Result<BTreeSet<u64>, EngineErr
 fn evaluate_immutable_expression(
     expression: &CompiledExpression,
     index: &EqualityIndex,
+    range: Option<&RangeIndex>,
     universe: &BTreeSet<u64>,
     explain: &mut QueryExplain,
 ) -> Result<BTreeSet<u64>, EngineError> {
@@ -1756,11 +2298,17 @@ fn evaluate_immutable_expression(
                 .lookup(term)?
                 .map_or_else(BTreeSet::new, |(_, ids)| ids.into_iter().collect())
         }
+        CompiledExpression::Range(term) => range
+            .ok_or(EngineError::Schema("range index is unavailable"))?
+            .lookup(term)?
+            .into_iter()
+            .collect(),
+        CompiledExpression::Residual { .. } => universe.clone(),
         CompiledExpression::And(children) => {
             let mut ordered = children
                 .iter()
                 .map(|child| {
-                    immutable_cardinality_estimate(child, index, universe.len())
+                    immutable_cardinality_estimate(child, index, range, universe.len())
                         .map(|estimate| (estimate, child))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1768,14 +2316,16 @@ fn evaluate_immutable_expression(
             let mut ordered = ordered.into_iter();
             let mut result = ordered
                 .next()
-                .map(|(_, child)| evaluate_immutable_expression(child, index, universe, explain))
+                .map(|(_, child)| {
+                    evaluate_immutable_expression(child, index, range, universe, explain)
+                })
                 .transpose()?
                 .unwrap_or_default();
             for (_, child) in ordered {
                 if result.is_empty() {
                     break;
                 }
-                let set = evaluate_immutable_expression(child, index, universe, explain)?;
+                let set = evaluate_immutable_expression(child, index, range, universe, explain)?;
                 result.retain(|document_id| set.contains(document_id));
             }
             result
@@ -1784,13 +2334,13 @@ fn evaluate_immutable_expression(
             let mut result = BTreeSet::new();
             for child in children {
                 result.extend(evaluate_immutable_expression(
-                    child, index, universe, explain,
+                    child, index, range, universe, explain,
                 )?);
             }
             result
         }
         CompiledExpression::Not(child) => {
-            let excluded = evaluate_immutable_expression(child, index, universe, explain)?;
+            let excluded = evaluate_immutable_expression(child, index, range, universe, explain)?;
             universe.difference(&excluded).copied().collect()
         }
     })
@@ -1799,28 +2349,40 @@ fn evaluate_immutable_expression(
 fn immutable_cardinality_estimate(
     expression: &CompiledExpression,
     index: &EqualityIndex,
+    range: Option<&RangeIndex>,
     universe: usize,
 ) -> Result<u64, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => index.cardinality(term)?,
+        CompiledExpression::Range(term) => u64::try_from(
+            range
+                .ok_or(EngineError::Schema("range index is unavailable"))?
+                .lookup(term)?
+                .len(),
+        )
+        .unwrap_or(u64::MAX),
+        CompiledExpression::Residual { .. } => u64::try_from(universe).unwrap_or(u64::MAX),
         CompiledExpression::And(children) => {
             let mut estimate = u64::MAX;
             for child in children {
-                estimate = estimate.min(immutable_cardinality_estimate(child, index, universe)?);
+                estimate = estimate.min(immutable_cardinality_estimate(
+                    child, index, range, universe,
+                )?);
             }
             estimate
         }
         CompiledExpression::Or(children) => {
             let mut estimate = 0_u64;
             for child in children {
-                estimate = estimate
-                    .saturating_add(immutable_cardinality_estimate(child, index, universe)?);
+                estimate = estimate.saturating_add(immutable_cardinality_estimate(
+                    child, index, range, universe,
+                )?);
             }
             estimate.min(u64::try_from(universe).unwrap_or(u64::MAX))
         }
         CompiledExpression::Not(child) => {
             u64::try_from(universe).unwrap_or(u64::MAX).saturating_sub(
-                immutable_cardinality_estimate(child, index, universe)?
+                immutable_cardinality_estimate(child, index, range, universe)?
                     .min(u64::try_from(universe).unwrap_or(u64::MAX)),
             )
         }
@@ -1830,14 +2392,21 @@ fn immutable_cardinality_estimate(
 fn evaluate_mutable_expression(
     expression: &CompiledExpression,
     index: &MutableEqualityDelta,
+    range: Option<&MutableRangeDelta>,
     universe: &BTreeSet<u64>,
 ) -> Result<BTreeSet<u64>, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => index.lookup(term)?.into_iter().collect(),
+        CompiledExpression::Range(term) => range
+            .ok_or(EngineError::Schema("range index is unavailable"))?
+            .lookup(term)?
+            .into_iter()
+            .collect(),
+        CompiledExpression::Residual { .. } => universe.clone(),
         CompiledExpression::And(children) => {
             let mut sets = children
                 .iter()
-                .map(|child| evaluate_mutable_expression(child, index, universe))
+                .map(|child| evaluate_mutable_expression(child, index, range, universe))
                 .collect::<Result<Vec<_>, _>>()?;
             sets.sort_unstable_by_key(BTreeSet::len);
             let mut sets = sets.into_iter();
@@ -1850,12 +2419,12 @@ fn evaluate_mutable_expression(
         CompiledExpression::Or(children) => {
             let mut result = BTreeSet::new();
             for child in children {
-                result.extend(evaluate_mutable_expression(child, index, universe)?);
+                result.extend(evaluate_mutable_expression(child, index, range, universe)?);
             }
             result
         }
         CompiledExpression::Not(child) => {
-            let excluded = evaluate_mutable_expression(child, index, universe)?;
+            let excluded = evaluate_mutable_expression(child, index, range, universe)?;
             universe.difference(&excluded).copied().collect()
         }
     })
@@ -1873,6 +2442,31 @@ fn evaluate_record_expression(
             equality_terms(term.field_id, field.value_type, field.decode()?)
                 .iter()
                 .any(|candidate| candidate == term)
+        }
+        CompiledExpression::Range(term) => {
+            let Some(field) = record.field(term.field_id)? else {
+                return Ok(false);
+            };
+            sortable_record_values(field.decode()?)?
+                .iter()
+                .any(|key| range_key_matches(key, term))
+        }
+        CompiledExpression::Residual {
+            field_id,
+            value_type,
+            operator,
+            value,
+        } => {
+            let Some(field) = record.field(*field_id)? else {
+                return Ok(false);
+            };
+            evaluate_residual(
+                *field_id,
+                *value_type,
+                field.decode()?,
+                *operator,
+                value.clone(),
+            )?
         }
         CompiledExpression::And(children) => {
             let mut matches = true;
@@ -1896,6 +2490,54 @@ fn evaluate_record_expression(
         }
         CompiledExpression::Not(child) => !evaluate_record_expression(child, record)?,
     })
+}
+
+fn range_key_matches(key: &[u8], term: &RangeTerm) -> bool {
+    let lower = term
+        .lower
+        .as_ref()
+        .is_none_or(|bound| key > bound.key.as_slice() || (bound.inclusive && key == bound.key));
+    let upper = term
+        .upper
+        .as_ref()
+        .is_none_or(|bound| key < bound.key.as_slice() || (bound.inclusive && key == bound.key));
+    lower && upper
+}
+
+fn evaluate_residual(
+    field_id: u16,
+    value_type: RecordValueType,
+    actual: RecordValue,
+    operator: ComparisonOperator,
+    expected: RecordValue,
+) -> Result<bool, EngineError> {
+    if matches!(operator, ComparisonOperator::Eq | ComparisonOperator::Ne) {
+        let expected_terms = equality_terms(field_id, value_type, expected);
+        let matches = equality_terms(field_id, value_type, actual)
+            .iter()
+            .any(|term| expected_terms.contains(term));
+        return Ok(if operator == ComparisonOperator::Eq {
+            matches
+        } else {
+            !matches
+        });
+    }
+    let expected =
+        sortable_record_values(expected)?
+            .into_iter()
+            .next()
+            .ok_or(EngineError::Schema(
+                "null supports only equality residual comparisons",
+            ))?;
+    Ok(sortable_record_values(actual)?
+        .iter()
+        .any(|actual| match operator {
+            ComparisonOperator::Lt => actual < &expected,
+            ComparisonOperator::Le => actual <= &expected,
+            ComparisonOperator::Gt => actual > &expected,
+            ComparisonOperator::Ge => actual >= &expected,
+            ComparisonOperator::Eq | ComparisonOperator::Ne => unreachable!(),
+        }))
 }
 
 fn record_visible(metadata: RecordMetadata, visible: u64, now: i64) -> bool {
@@ -2619,5 +3261,37 @@ mod tests {
             )
             .expect("insert after restart");
         assert_eq!(inserted.metadata.document_id, 181);
+    }
+
+    #[test]
+    fn sortable_encodings_preserve_numeric_order_and_normalize_zero() {
+        let integers = [i64::MIN, -1, 0, 1, i64::MAX]
+            .into_iter()
+            .map(|value| {
+                sortable_record_values(RecordValue::Int64(value)).expect("integer")[0].clone()
+            })
+            .collect::<Vec<_>>();
+        assert!(integers.windows(2).all(|window| window[0] < window[1]));
+
+        let decimals = [i128::MIN, -1, 0, 1, i128::MAX]
+            .into_iter()
+            .map(|value| {
+                sortable_record_values(RecordValue::Decimal(value)).expect("decimal")[0].clone()
+            })
+            .collect::<Vec<_>>();
+        assert!(decimals.windows(2).all(|window| window[0] < window[1]));
+
+        let floats = [f64::NEG_INFINITY, -100.0, -0.0, 0.0, 100.0, f64::INFINITY]
+            .into_iter()
+            .map(|value| {
+                sortable_record_values(RecordValue::Float64(value)).expect("float")[0].clone()
+            })
+            .collect::<Vec<_>>();
+        assert!(floats.windows(2).all(|window| window[0] <= window[1]));
+        assert_eq!(floats[2], floats[3]);
+        assert!(matches!(
+            sortable_record_values(RecordValue::Float64(f64::NAN)),
+            Err(EngineError::Schema(_))
+        ));
     }
 }

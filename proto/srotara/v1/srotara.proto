@@ -90,6 +90,7 @@ enum ErrorCode {
   ERROR_CODE_DUPLICATE_ITEM_ID = 19;
   ERROR_CODE_DISK_FULL = 20;
   ERROR_CODE_FLUSH_FAILED = 21;
+  ERROR_CODE_CURSOR_INVALID = 22;
 }
 
 message ErrorDetail {
@@ -261,6 +262,7 @@ message CollectionStatus {
   uint64 pending_reclamation = 10;
   string degraded_reason = 11;
   string request_id = 12;
+  uint64 expired_documents_cleaned = 13;
 }
 
 message StorageStatus {
@@ -448,12 +450,14 @@ message ExecuteQueryRequest {
   repeated string fields = 4;
   uint32 limit = 5;
   bool explain = 6;
+  string cursor = 7;
 }
 
 message QueryResponse {
   repeated bytes documents = 1;
   QueryExplain explain = 2;
   string request_id = 3;
+  string next_cursor = 4;
 }
 
 message QueryExpression {
@@ -462,12 +466,41 @@ message QueryExpression {
     QueryAnd and = 2;
     QueryOr or = 3;
     QueryNot not = 4;
+    RangePredicate range = 5;
+    ResidualPredicate residual = 6;
   }
 }
 
 message EqualityPredicate {
   string field = 1;
   FieldValue value = 2;
+}
+
+message QueryBound {
+  FieldValue value = 1;
+  bool inclusive = 2;
+}
+
+message RangePredicate {
+  string field = 1;
+  QueryBound lower = 2;
+  QueryBound upper = 3;
+}
+
+enum ComparisonOperator {
+  COMPARISON_OPERATOR_UNSPECIFIED = 0;
+  COMPARISON_OPERATOR_EQ = 1;
+  COMPARISON_OPERATOR_NE = 2;
+  COMPARISON_OPERATOR_LT = 3;
+  COMPARISON_OPERATOR_LE = 4;
+  COMPARISON_OPERATOR_GT = 5;
+  COMPARISON_OPERATOR_GE = 6;
+}
+
+message ResidualPredicate {
+  string field = 1;
+  ComparisonOperator operator = 2;
+  FieldValue value = 3;
 }
 
 message QueryAnd {
