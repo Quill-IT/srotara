@@ -340,9 +340,9 @@ Common kind: `4`; first block kind: `4`; 64 KiB checksum blocks.
 
 ### 8.2 Primary header and slots
 
-The 64-byte primary payload header stores algorithm `1`, probing `1`, slot bytes `32`, maximum
-load basis points `7000`, maximum probes `64`, seed `u64`, slot count `u64`, entry count `u64`,
-slot offset/length `u64`, key-byte offset/length `u64`.
+The 72-byte primary payload header stores algorithm `1`, probing `1`, slot bytes `32`, maximum
+load basis points `7000`, maximum probes `64`, six reserved zero bytes, seed `u64`, slot count
+`u64`, entry count `u64`, slot offset/length `u64`, and key-byte offset/length `u64`.
 
 Each 32-byte slot:
 
@@ -398,19 +398,65 @@ Bitmap words are little-endian `u64`; tables use fixed-width entries declared in
 
 ## 14. Recovery log
 
-Common kind/block kind: `10`; default segment size 256 MiB.
+Common kind: `10`; default preallocated generation size 256 MiB. Mutable files use the common
+header directly and do not use the immutable generic-block wrapper.
 
-The log is divided into 64 KiB checksum blocks. Each mutation frame begins with length `u32`,
-version `u16`, operation `u16`, commit sequence `u64`, collection UUID, document ID/version,
-payload length, header CRC32C, payload, and frame CRC32C. A torn final frame is ignored. Unknown
-operations or corruption before the final incomplete frame fail the collection closed.
+The 64-byte log header at absolute offset 64 contains magic `SRTRWAL1`, generation `u64`,
+valid-end hint `u64`, last-sequence hint `u64`, CRC32C over the first 32 header bytes, and
+28 reserved zero bytes. Recovery does not trust the hints: it scans complete frames from absolute
+offset 128.
+
+Each aligned frame has the following exact layout:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | Total aligned frame length; written last as the publication word |
+| 4 | 2 | Frame version, `1` |
+| 6 | 2 | Operation: `1 PUT`, `2 DELETE` |
+| 8 | 8 | Commit sequence |
+| 16 | 16 | Collection UUID |
+| 32 | 8 | Document ID |
+| 40 | 8 | Document version |
+| 48 | 4 | Canonical-key length |
+| 52 | 4 | Canonical-record length |
+| 56 | 4 | CRC32C over bytes `[4,56)` |
+| 60 | 4 | Reserved zero |
+| 64 | variable | Key bytes followed immediately by canonical record bytes |
+| final 4 | 4 | CRC32C over bytes `[4, final 4)` including zero alignment padding |
+
+A zero publication word terminates the valid prefix. A torn final frame is ignored. Unknown
+operations or interior corruption fail the collection closed.
 
 ## 15. Mutable delta
 
-Common kind/block kind: `11`; default segment size 256 MiB. It is single-writer append-only.
-Frames identify delta role (record, primary, equality, range, visibility), sequence, frame length,
-payload length, header CRC32C, payload, and frame CRC32C. Publication of visible sequence occurs
-only after every logical mutation frame is complete.
+Common kind: `11`; default preallocated generation size 256 MiB. The Phase 2 primary delta starts
+with a 128-byte delta header at absolute offset 64: magic `SRTRPDL1`, hash seed, slot count, entry
+count, key tail, next document ID, last sequence, CRC32C over bytes `[0,56)`, and 68 reserved zero
+bytes.
+
+The slot array follows at absolute offset 192. Each slot is 96 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | XXH3 fingerprint |
+| 8 | 8 | Document ID |
+| 16 | 8 | Absolute key offset |
+| 24 | 4 | Key length |
+| 28 | 4 | Occupied/tombstone flags |
+| 32 | 8 | Record/recovery generation |
+| 40 | 8 | Record offset |
+| 48 | 4 | Record length |
+| 52 | 4 | Schema version |
+| 56 | 8 | Document version |
+| 64 | 8 | Commit sequence |
+| 72 | 8 | Effective expiration UTC microseconds or `i64::MAX` |
+| 80 | 2 | Probe distance |
+| 82 | 2 | Reserved zero |
+| 84 | 4 | CRC32C over bytes `[0,84)` |
+| 88 | 8 | Reserved zero |
+
+Canonical keys occupy the remaining mapped region and are verified byte-for-byte. The delta is
+single-writer and bounded by the 70% load factor, 64-probe limit, and mapped key region.
 
 ## 16. WebAssembly function
 

@@ -1,0 +1,58 @@
+{
+  "benchmark": "srotara-phase2-document-load-v1",
+  "generated_at_epoch_seconds": 1785015799,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 191 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "physical_memory_bytes": 34163847168,
+    "python": "3.12.13"
+  },
+  "configuration": {
+    "stream_items": 10000,
+    "read_workers": 16,
+    "gate_reads": 10000,
+    "flush_interval_ms": 5000,
+    "recovery_log_bytes": 268435456,
+    "primary_delta_bytes": 268435456,
+    "build_profile": "release"
+  },
+  "records": 1000000,
+  "ingest_documents_per_second": 3460.2076124567475,
+  "ingest_response_interval_microseconds": {
+    "p50": 262,
+    "p95": 467,
+    "p99": 606,
+    "p999": 1061
+  },
+  "warm_primary_reads": 10000,
+  "warm_primary_reads_per_second": 6277.463904608238,
+  "warm_primary_read_latency_microseconds": {
+    "p50": 145,
+    "p95": 231,
+    "p99": 339,
+    "p999": 522
+  },
+  "concurrent_primary_reads": 100000,
+  "concurrent_primary_reads_per_second": 10847.16346670523,
+  "concurrent_primary_read_latency_microseconds": {
+    "p50": 1323,
+    "p95": 2785,
+    "p99": 3829,
+    "p999": 16919
+  },
+  "rss_bytes": {
+    "before": 6467584,
+    "after_ingest": 414838784,
+    "after_reads": 413237248
+  },
+  "visible_sequence": 1000000,
+  "durable_sequence": 1000000,
+  "initial_durable_lag": 28893,
+  "durable_lag_after_catchup": 0,
+  "durability_catchup_milliseconds": 1094.0000000409782,
+  "restart_milliseconds": 905.9999999590218,
+  "restart_probe_count": 3,
+  "item_errors": 0
+}

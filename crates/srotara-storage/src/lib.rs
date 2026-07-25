@@ -3,6 +3,25 @@
 //! Published files are immutable. This crate is the only workspace crate allowed to create
 //! read-only memory mappings; consumers receive checked byte slices and decoded headers.
 
+mod builder;
+mod mutable;
+mod record;
+mod recovery;
+mod segment;
+
+pub use builder::ImmutableFileBuilder;
+pub use mutable::MutableMappedFile;
+pub use record::{
+    FIELD_DIRECTORY_ENTRY_LEN, FieldView, RECORD_ENCODING_VERSION, RECORD_HEADER_LEN,
+    RecordCardinality, RecordError, RecordField, RecordMetadata, RecordValue, RecordValueType,
+    RecordView, encode_record, parse_record,
+};
+pub use recovery::{
+    MutationFrame, MutationOperation, RecoveryError, RecoveryFrameView, RecoveryLog,
+    RecoveryRecordRef, RecoverySummary,
+};
+pub use segment::{RecordSegment, RecordSegmentBuilder, RecordSegmentError, SegmentRecordRef};
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::ops::Range;

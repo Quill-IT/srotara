@@ -168,6 +168,11 @@ pub struct ExpirationPolicy {
 impl ExpirationPolicy {
     /// Validates policy relationships and bounded duration encoding.
     pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.default_ttl_seconds == Some(0) || self.max_ttl_seconds == Some(0) {
+            return Err(SchemaError::InvalidExpiration(
+                "TTL durations must be positive",
+            ));
+        }
         if let (Some(default), Some(maximum)) = (self.default_ttl_seconds, self.max_ttl_seconds)
             && default > maximum
         {
@@ -175,12 +180,8 @@ impl ExpirationPolicy {
                 "default TTL exceeds maximum TTL",
             ));
         }
-        if self.document_override == DocumentOverride::ShortenOnly
-            && self.default_ttl_seconds.is_none()
-        {
-            return Err(SchemaError::InvalidExpiration(
-                "SHORTEN_ONLY requires a default TTL",
-            ));
+        if self.document_override == DocumentOverride::Any && self.max_ttl_seconds.is_none() {
+            return Err(SchemaError::InvalidExpiration("ANY requires a maximum TTL"));
         }
         Ok(())
     }

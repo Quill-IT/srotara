@@ -34,6 +34,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// gRPC transport configuration.
     pub grpc: GrpcConfig,
+    /// Mmap-native mutable storage configuration.
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Grace period for application-level shutdown work.
     pub shutdown_grace_ms: u64,
     /// Structured log configuration.
@@ -44,6 +47,31 @@ pub struct ServerConfig {
     /// Collection definitions reconciled before readiness.
     #[serde(default)]
     pub collections: Vec<CollectionDefinition>,
+}
+
+/// Bounded mutable storage sizes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Preallocated mapped recovery-log bytes per active written collection.
+    #[serde(default = "default_mutable_bytes")]
+    pub recovery_log_bytes: usize,
+    /// Preallocated mapped primary-delta bytes per active written collection.
+    #[serde(default = "default_mutable_bytes")]
+    pub primary_delta_bytes: usize,
+    /// Background flush interval.
+    #[serde(default = "default_flush_interval_ms")]
+    pub flush_interval_ms: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            recovery_log_bytes: default_mutable_bytes(),
+            primary_delta_bytes: default_mutable_bytes(),
+            flush_interval_ms: default_flush_interval_ms(),
+        }
+    }
 }
 
 /// gRPC listener and admission configuration.
@@ -203,6 +231,24 @@ impl ServerConfig {
             1,
             300_000,
         )?;
+        validate_range(
+            "storage.recovery_log_bytes",
+            self.storage.recovery_log_bytes as u64,
+            64 * 1024,
+            4 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.primary_delta_bytes",
+            self.storage.primary_delta_bytes as u64,
+            64 * 1024,
+            4 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.flush_interval_ms",
+            self.storage.flush_interval_ms,
+            1,
+            60_000,
+        )?;
         validate_range("shutdown_grace_ms", self.shutdown_grace_ms, 1, 300_000)?;
 
         if self.node_id.is_empty()
@@ -251,6 +297,14 @@ fn validate_range(
     Ok(())
 }
 
+const fn default_mutable_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+const fn default_flush_interval_ms() -> u64 {
+    50
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +323,7 @@ mod tests {
                 request_timeout_ms: 30_000,
                 tls: TlsConfig { enabled: false },
             },
+            storage: StorageConfig::default(),
             shutdown_grace_ms: 5_000,
             log: LogConfig {
                 filter: "info".to_owned(),

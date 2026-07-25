@@ -35,4 +35,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "canonical_record"
+path = "fuzz_targets/canonical_record.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

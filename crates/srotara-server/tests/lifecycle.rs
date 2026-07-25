@@ -189,7 +189,7 @@ async fn permits_loopback_plaintext_and_rejects_remote_plaintext() {
 }
 
 #[tokio::test]
-async fn enforces_message_size_and_returns_typed_placeholder_error() {
+async fn enforces_message_size_and_returns_typed_document_error() {
     let server = TestServer::start(TestServerOptions {
         max_decoding_message_bytes: 1_024,
         ..TestServerOptions::default()
@@ -207,20 +207,33 @@ async fn enforces_message_size_and_returns_typed_placeholder_error() {
     let placeholder = documents
         .put_document(PutDocumentRequest {
             collection: "not-created".to_owned(),
-            document: Vec::new(),
+            document: Some(srotara_api::v1::DocumentInput {
+                representation: Some(srotara_api::v1::document_input::Representation::Json(
+                    b"{}".to_vec(),
+                )),
+            }),
+            expiration: None,
         })
         .await
-        .expect_err("Phase 0 document call is unimplemented");
-    assert_eq!(placeholder.code(), Code::Unimplemented);
+        .expect_err("missing collection fails");
+    assert_eq!(placeholder.code(), Code::NotFound);
     let detail = <srotara_api::v1::ErrorDetail as prost::Message>::decode(placeholder.details())
         .expect("typed error detail");
-    assert_eq!(detail.code, srotara_api::v1::ErrorCode::Unsupported as i32);
+    assert_eq!(
+        detail.code,
+        srotara_api::v1::ErrorCode::CollectionNotFound as i32
+    );
     assert!(!detail.request_id.is_empty());
 
     let oversized = documents
         .put_document(PutDocumentRequest {
             collection: "oversized".to_owned(),
-            document: vec![0_u8; 2_048],
+            document: Some(srotara_api::v1::DocumentInput {
+                representation: Some(srotara_api::v1::document_input::Representation::Json(
+                    vec![0_u8; 2_048],
+                )),
+            }),
+            expiration: None,
         })
         .await
         .expect_err("oversized request fails");
