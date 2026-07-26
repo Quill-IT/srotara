@@ -1,0 +1,47 @@
+{
+  "benchmark": "srotara-phase7-production-security-v1",
+  "generated_at_epoch_seconds": 1785034208,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "logical_cpus": 16,
+    "python": "3.12.13"
+  },
+  "development": {
+    "secure": false,
+    "records": 1000,
+    "reads": 1000,
+    "ingest_documents_per_second": 179.75912277659435,
+    "read_operations_per_second": 2785.515319907915,
+    "read_latency_microseconds": {
+      "p50": 561,
+      "p95": 1446,
+      "p99": 1769,
+      "p999": 15428
+    },
+    "principal_worker_p99_microseconds": [1719, 1810],
+    "fairness_p99_ratio": 1.052937754508435,
+    "query_batch_completed": 8,
+    "errors": 0
+  },
+  "production_tls_mtls_auth": {
+    "secure": true,
+    "records": 1000,
+    "reads": 1000,
+    "ingest_documents_per_second": 188.21757951902399,
+    "read_operations_per_second": 3048.7804879953255,
+    "read_latency_microseconds": {
+      "p50": 613,
+      "p95": 836,
+      "p99": 1027,
+      "p999": 2728
+    },
+    "principal_worker_p99_microseconds": [992, 1060],
+    "fairness_p99_ratio": 1.0685483870967742,
+    "query_batch_completed": 8,
+    "errors": 0
+  },
+  "security_p99_overhead_percent": -41.944601469756925,
+  "review_threshold_percent": 200.0,
+  "review_passed": true
+}

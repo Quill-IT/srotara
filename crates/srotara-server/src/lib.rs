@@ -2,6 +2,7 @@
 
 pub mod config;
 mod data_dir;
+mod security;
 mod service;
 
 use std::fs;
@@ -23,11 +24,12 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::config::ValidatedConfig;
+use crate::config::{GrpcConfig, Mode, TlsConfig, ValidatedConfig};
+use crate::security::{AuthenticationInterceptor, Authenticator, ListenerPlane};
 
 /// Fatal server startup or lifecycle failure.
 #[derive(Debug, Error)]
@@ -53,6 +55,9 @@ pub enum ServerError {
     /// Document storage recovery failed.
     #[error("document engine startup failed: {0}")]
     Engine(#[from] EngineError),
+    /// TLS, reflection, or authentication state could not be prepared safely.
+    #[error("production security configuration could not be loaded")]
+    SecurityConfiguration,
 }
 
 /// Machine-readable readiness discovery state.
@@ -62,6 +67,9 @@ struct ReadyFile<'a> {
     api_version: u32,
     node_id: &'a str,
     grpc_address: String,
+    grpc_tls: bool,
+    admin_grpc_address: Option<String>,
+    admin_grpc_tls: bool,
     process_id: u32,
     commit: &'a str,
     target: &'a str,
@@ -69,7 +77,8 @@ struct ReadyFile<'a> {
 
 /// Runs one real Srotara server until Ctrl+C or a successful Shutdown RPC.
 pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
-    let data_lock = DataDirectoryLock::acquire(&config.source.data_dir)?;
+    let production = config.source.mode == Mode::Production;
+    let data_lock = DataDirectoryLock::acquire(&config.source.data_dir, production)?;
     let catalog = Arc::new(Catalog::open(&config.source.data_dir)?);
     let reconciliation = catalog.reconcile(&config.source.collections)?;
     if !reconciliation.conflicts.is_empty() {
@@ -81,6 +90,29 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         .await
         .map_err(ServerError::Bind)?;
     let local_address = listener.local_addr().map_err(ServerError::Bind)?;
+    let admin_listener = if let Some(address) = config.admin_listen {
+        Some(
+            TcpListener::bind(address)
+                .await
+                .map_err(ServerError::Bind)?,
+        )
+    } else {
+        None
+    };
+    let admin_local_address = admin_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()
+        .map_err(ServerError::Bind)?;
+    let data_tls = prepare_tls(&config.source.grpc.tls)?;
+    let admin_tls = config
+        .source
+        .admin_grpc
+        .as_ref()
+        .map(|grpc| prepare_tls(&grpc.tls))
+        .transpose()?
+        .flatten();
+    let authenticator = Authenticator::new(&config.source.security);
     let document_engine = Arc::new(DocumentEngine::open(
         &config.source.data_dir,
         Arc::clone(&catalog),
@@ -96,7 +128,7 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
             emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
         },
     )?);
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut flush_shutdown_rx = shutdown_rx.clone();
     let state = ServiceState::new(
         config.source.node_id.clone(),
@@ -104,6 +136,8 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         catalog,
         Arc::clone(&document_engine),
         config.source.query.clone(),
+        config.source.security.max_bulk_items,
+        config.source.security.max_bulk_bytes,
     );
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
     let flush_engine = Arc::clone(&document_engine);
@@ -127,75 +161,61 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         }
     });
 
-    let (health_reporter, health_service) = tonic_health::server::health_reporter();
-    health_reporter
-        .set_serving::<LifecycleServiceServer<ServiceState>>()
-        .await;
     state.mark_ready();
 
     if let Some(path) = &config.source.ready_file {
-        publish_ready_file(path, &config, local_address)?;
+        publish_ready_file(path, &config, local_address, admin_local_address)?;
     }
 
     info!(
         event = "server_ready",
         node_id = config.source.node_id,
         grpc_address = %local_address,
-        data_dir = %config.source.data_dir.display(),
-        lock_file = %data_lock.path().display(),
+        grpc_tls = config.source.grpc.tls.enabled,
+        admin_listener = admin_local_address.is_some(),
+        admin_grpc_tls = config.source.admin_grpc.as_ref().is_some_and(|grpc| grpc.tls.enabled),
+        data_directory_locked = !data_lock.path().as_os_str().is_empty(),
         api_version = srotara_api::API_VERSION,
         storage_format_version = srotara_api::STORAGE_FORMAT_VERSION,
         "server is ready"
     );
 
-    let max_decode = config.source.grpc.max_decoding_message_bytes;
-    let max_encode = config.source.grpc.max_encoding_message_bytes;
-    let lifecycle = LifecycleServiceServer::new(state.clone())
-        .max_decoding_message_size(max_decode)
-        .max_encoding_message_size(max_encode);
-    let collections = CollectionServiceServer::new(state.clone())
-        .max_decoding_message_size(max_decode)
-        .max_encoding_message_size(max_encode);
-    let documents = DocumentServiceServer::new(state.clone())
-        .max_decoding_message_size(max_decode)
-        .max_encoding_message_size(max_encode);
-    let queries = QueryServiceServer::new(state.clone())
-        .max_decoding_message_size(max_decode)
-        .max_encoding_message_size(max_encode);
-
-    let ctrl_c_state = state.clone();
     let ready_file = config.source.ready_file.clone();
-    let shutdown = async move {
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(error) = result {
-                    error!(%error, "ctrl_c_handler_failed");
-                }
-                ctrl_c_state.mark_not_ready();
-            }
-            result = shutdown_rx.changed() => {
-                if result.is_err() {
-                    error!("shutdown_signal_channel_closed");
-                }
-            }
-        }
+    let reflection = config.source.security.reflection_enabled;
+    let serve_result = if let (Some(admin_listener), Some(admin_grpc)) =
+        (admin_listener, config.source.admin_grpc.clone())
+    {
+        let data = serve_data_listener(
+            listener,
+            state.clone(),
+            config.source.grpc.clone(),
+            data_tls,
+            authenticator.clone(),
+            shutdown_rx.clone(),
+            reflection,
+        );
+        let admin = serve_admin_listener(
+            admin_listener,
+            state.clone(),
+            admin_grpc,
+            admin_tls,
+            authenticator,
+            shutdown_rx,
+            reflection,
+        );
+        tokio::try_join!(data, admin).map(|_| ())
+    } else {
+        serve_combined_listener(
+            listener,
+            state.clone(),
+            config.source.grpc.clone(),
+            data_tls,
+            authenticator,
+            shutdown_rx,
+            reflection,
+        )
+        .await
     };
-
-    let serve_result = Server::builder()
-        .tcp_nodelay(true)
-        .load_shed(true)
-        .concurrency_limit_per_connection(config.source.grpc.max_concurrent_requests)
-        .max_concurrent_streams(Some(
-            u32::try_from(config.source.grpc.max_concurrent_requests).unwrap_or(u32::MAX),
-        ))
-        .timeout(Duration::from_millis(config.source.grpc.request_timeout_ms))
-        .add_service(health_service)
-        .add_service(lifecycle)
-        .add_service(collections)
-        .add_service(documents)
-        .add_service(queries)
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-        .await;
 
     state.mark_not_ready();
     flush_task.abort();
@@ -210,10 +230,229 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
     serve_result.map_err(ServerError::Transport)
 }
 
+async fn serve_data_listener(
+    listener: TcpListener,
+    state: ServiceState,
+    grpc: GrpcConfig,
+    tls: Option<ServerTlsConfig>,
+    authenticator: Authenticator,
+    shutdown: watch::Receiver<bool>,
+    reflection_enabled: bool,
+) -> Result<(), tonic::transport::Error> {
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<LifecycleServiceServer<ServiceState>>()
+        .await;
+    let reflection = reflection_service(reflection_enabled);
+    let interceptor = AuthenticationInterceptor::new(authenticator, ListenerPlane::Data);
+    let lifecycle = secured(
+        LifecycleServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let documents = secured(
+        DocumentServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let queries = secured(
+        QueryServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor,
+    );
+    server_builder(&grpc, tls)?
+        .add_service(health_service)
+        .add_optional_service(reflection)
+        .add_service(lifecycle)
+        .add_service(documents)
+        .add_service(queries)
+        .serve_with_incoming_shutdown(
+            TcpListenerStream::new(listener),
+            shutdown_signal(state, shutdown),
+        )
+        .await
+}
+
+async fn serve_admin_listener(
+    listener: TcpListener,
+    state: ServiceState,
+    grpc: GrpcConfig,
+    tls: Option<ServerTlsConfig>,
+    authenticator: Authenticator,
+    shutdown: watch::Receiver<bool>,
+    reflection_enabled: bool,
+) -> Result<(), tonic::transport::Error> {
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<LifecycleServiceServer<ServiceState>>()
+        .await;
+    let reflection = reflection_service(reflection_enabled);
+    let interceptor = AuthenticationInterceptor::new(authenticator, ListenerPlane::Admin);
+    let lifecycle = secured(
+        LifecycleServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let collections = secured(
+        CollectionServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor,
+    );
+    server_builder(&grpc, tls)?
+        .add_service(health_service)
+        .add_optional_service(reflection)
+        .add_service(lifecycle)
+        .add_service(collections)
+        .serve_with_incoming_shutdown(
+            TcpListenerStream::new(listener),
+            shutdown_signal(state, shutdown),
+        )
+        .await
+}
+
+async fn serve_combined_listener(
+    listener: TcpListener,
+    state: ServiceState,
+    grpc: GrpcConfig,
+    tls: Option<ServerTlsConfig>,
+    authenticator: Authenticator,
+    shutdown: watch::Receiver<bool>,
+    reflection_enabled: bool,
+) -> Result<(), tonic::transport::Error> {
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<LifecycleServiceServer<ServiceState>>()
+        .await;
+    let reflection = reflection_service(reflection_enabled);
+    let interceptor = AuthenticationInterceptor::new(authenticator, ListenerPlane::Combined);
+    let lifecycle = secured(
+        LifecycleServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let collections = secured(
+        CollectionServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let documents = secured(
+        DocumentServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let queries = secured(
+        QueryServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor,
+    );
+    server_builder(&grpc, tls)?
+        .add_service(health_service)
+        .add_optional_service(reflection)
+        .add_service(lifecycle)
+        .add_service(collections)
+        .add_service(documents)
+        .add_service(queries)
+        .serve_with_incoming_shutdown(
+            TcpListenerStream::new(listener),
+            shutdown_signal(state, shutdown),
+        )
+        .await
+}
+
+fn server_builder(
+    grpc: &GrpcConfig,
+    tls: Option<ServerTlsConfig>,
+) -> Result<Server, tonic::transport::Error> {
+    let mut server = Server::builder()
+        .tcp_nodelay(true)
+        .load_shed(true)
+        .concurrency_limit_per_connection(grpc.max_concurrent_requests)
+        .max_concurrent_streams(Some(
+            u32::try_from(grpc.max_concurrent_requests).unwrap_or(u32::MAX),
+        ))
+        .timeout(Duration::from_millis(grpc.request_timeout_ms));
+    if let Some(tls) = tls {
+        server = server.tls_config(tls)?;
+    }
+    Ok(server)
+}
+
+fn reflection_service(
+    enabled: bool,
+) -> Option<
+    tonic_reflection::server::v1::ServerReflectionServer<
+        impl tonic_reflection::server::v1::ServerReflection,
+    >,
+> {
+    enabled
+        .then(|| {
+            tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(srotara_api::v1::FILE_DESCRIPTOR_SET)
+                .build_v1()
+                .ok()
+        })
+        .flatten()
+}
+
+fn secured<S>(
+    service: S,
+    interceptor: AuthenticationInterceptor,
+) -> tonic::service::interceptor::InterceptedService<S, AuthenticationInterceptor> {
+    tonic::service::interceptor::InterceptedService::new(service, interceptor)
+}
+
+async fn shutdown_signal(state: ServiceState, mut receiver: watch::Receiver<bool>) {
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            if let Err(error) = result {
+                error!(%error, "ctrl_c_handler_failed");
+            }
+            state.mark_not_ready();
+        }
+        result = receiver.changed() => {
+            if result.is_err() {
+                error!("shutdown_signal_channel_closed");
+            }
+        }
+    }
+}
+
+fn prepare_tls(config: &TlsConfig) -> Result<Option<ServerTlsConfig>, ServerError> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    let certificate = config
+        .certificate_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .ok_or(ServerError::SecurityConfiguration)?;
+    let private_key = config
+        .private_key_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .ok_or(ServerError::SecurityConfiguration)?;
+    let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(certificate, private_key));
+    if let Some(client_ca_path) = &config.client_ca_path {
+        let client_ca = fs::read(client_ca_path).map_err(|_| ServerError::SecurityConfiguration)?;
+        tls = tls.client_ca_root(Certificate::from_pem(client_ca));
+    }
+    Ok(Some(tls))
+}
+
 fn publish_ready_file(
     path: &Path,
     config: &ValidatedConfig,
     address: SocketAddr,
+    admin_address: Option<SocketAddr>,
 ) -> Result<(), ServerError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(ServerError::ReadyFile)?;
@@ -227,6 +466,13 @@ fn publish_ready_file(
         api_version: srotara_api::API_VERSION,
         node_id: &config.source.node_id,
         grpc_address: address.to_string(),
+        grpc_tls: config.source.grpc.tls.enabled,
+        admin_grpc_address: admin_address.map(|address| address.to_string()),
+        admin_grpc_tls: config
+            .source
+            .admin_grpc
+            .as_ref()
+            .is_some_and(|grpc| grpc.tls.enabled),
         process_id: std::process::id(),
         commit: env!("SROTARA_BUILD_COMMIT"),
         target: env!("SROTARA_BUILD_TARGET"),
@@ -236,7 +482,19 @@ fn publish_ready_file(
     })?;
     let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     fs::write(&temporary, bytes).map_err(ServerError::ReadyFile)?;
+    secure_ready_file(&temporary)?;
     fs::rename(&temporary, path).map_err(ServerError::ReadyFile)
+}
+
+#[cfg(unix)]
+fn secure_ready_file(path: &Path) -> Result<(), ServerError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(ServerError::ReadyFile)
+}
+
+#[cfg(not(unix))]
+fn secure_ready_file(_path: &Path) -> Result<(), ServerError> {
+    Ok(())
 }
 
 fn remove_ready_file(path: &Path) {

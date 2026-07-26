@@ -1,0 +1,45 @@
+groups:
+  - name: srotara-core
+    rules:
+      - alert: SrotaraVisibleDurableLag
+        expr: max by (collection) (srotara_visible_durable_lag) > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Srotara durability lag is growing for {{ $labels.collection }}
+      - alert: SrotaraCollectionDegraded
+        expr: max by (collection) (srotara_collection_degraded) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Srotara reports a degraded collection
+      - alert: SrotaraDiskPressureReadOnly
+        expr: max by (collection) (srotara_disk_pressure_read_only) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Srotara writes are disabled by disk headroom policy
+      - alert: SrotaraSecondaryIndexQuarantined
+        expr: max by (collection) (srotara_secondary_quarantined) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: A secondary index is quarantined
+      - alert: SrotaraReclamationBacklog
+        expr: max by (collection) (srotara_pending_reclamation) > 16
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Old mmap files cannot be reclaimed
+      - alert: SrotaraQueryFailureRate
+        expr: rate(srotara_batch_query_failures_total[5m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Correlated query item failures are elevated

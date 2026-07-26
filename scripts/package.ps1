@@ -21,7 +21,19 @@ Copy-Item -LiteralPath (Join-Path $RepositoryRoot "LICENSE") -Destination $Stagi
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot "THIRD_PARTY_NOTICES.md") -Destination $Staging
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot "README.md") -Destination $Staging
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot "config\srotara.example.yaml") -Destination $Staging
-Copy-Item -LiteralPath (Join-Path $RepositoryRoot "docs\platform-support.md") -Destination $Staging
+Copy-Item -LiteralPath (Join-Path $RepositoryRoot "config\srotara.production.example.yaml") -Destination $Staging
+$Documentation = New-Item -ItemType Directory -Path (Join-Path $Staging "docs")
+foreach ($Document in @(
+  "installation.md",
+  "operations.md",
+  "platform-support.md",
+  "production-security.md",
+  "storage-format-v1.md",
+  "upgrade-compatibility.md"
+)) {
+  Copy-Item -LiteralPath (Join-Path $RepositoryRoot "docs\$Document") -Destination $Documentation
+}
+Copy-Item -Recurse -LiteralPath (Join-Path $RepositoryRoot "operations") -Destination $Staging
 if (Test-Path -LiteralPath (Join-Path $RepositoryRoot "artifacts\sbom")) {
   Copy-Item -Recurse -LiteralPath (Join-Path $RepositoryRoot "artifacts\sbom") -Destination $Staging
 }

@@ -21,11 +21,15 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            executable: target/release/srotara-server.exe
+            executable: target/x86_64-pc-windows-msvc/release/srotara-server.exe
             archive_glob: artifacts/package/*.zip*
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            executable: target/release/srotara-server
+            executable: target/x86_64-unknown-linux-gnu/release/srotara-server
+            archive_glob: artifacts/package/*.tar.gz*
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            executable: target/x86_64-unknown-linux-musl/release/srotara-server
             archive_glob: artifacts/package/*.tar.gz*
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -47,6 +51,15 @@ jobs:
           python -m pip install --requirement clients/python/requirements.txt
           cargo install cargo-cyclonedx --version 0.5.9 --locked
 
+      - name: Install target and musl linker
+        shell: pwsh
+        run: |
+          rustup target add "${{ matrix.target }}"
+          if ("${{ matrix.target }}" -like "*-musl") {
+            sudo apt-get update
+            sudo apt-get install --yes musl-tools
+          }
+
       - name: Validate, integrate, and build exact tagged commit
         shell: pwsh
         run: |
@@ -55,7 +68,7 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --locked -- --test-threads=4
           cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-          cargo build --release --locked -p srotara-server --bin srotara-server
+          cargo build --release --locked --target "${{ matrix.target }}" -p srotara-server --bin srotara-server
           ./clients/python/generate.ps1
 
       - name: Generate release SBOM
@@ -111,9 +124,71 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  container:
+    name: Build, attest, and publish multi-platform OCI image
+    needs: qualify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image: ${{ steps.image.outputs.name }}
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Authenticate to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate OCI metadata
+        id: metadata
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - name: Build and publish linux/amd64 and linux/arm64
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Attest OCI provenance
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
   publish:
     name: Attest and publish GitHub release
-    needs: qualify
+    needs: [qualify, container]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -139,7 +214,7 @@ jobs:
 
       - name: Attest release files when repository plan supports attestations
         if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
         with:
           subject-path: release/*
 

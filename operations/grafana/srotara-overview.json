@@ -1,0 +1,48 @@
+{
+  "title": "Srotara Core Engine",
+  "uid": "srotara-core",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["srotara", "cache"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Visible / durable sequence lag",
+      "targets": [{"expr": "srotara_visible_durable_lag", "legendFormat": "{{collection}}"}],
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Degraded collections",
+      "targets": [{"expr": "sum(srotara_collection_degraded)"}],
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 0}
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Disk-pressure read-only",
+      "targets": [{"expr": "sum(srotara_disk_pressure_read_only)"}],
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 0}
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Pending mmap reclamation",
+      "targets": [{"expr": "srotara_pending_reclamation", "legendFormat": "{{collection}}"}],
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Query admission and failures",
+      "targets": [
+        {"expr": "srotara_batch_queries_in_flight", "legendFormat": "in flight"},
+        {"expr": "rate(srotara_batch_query_failures_total[5m])", "legendFormat": "failures/s"}
+      ],
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}
+    }
+  ]
+}
