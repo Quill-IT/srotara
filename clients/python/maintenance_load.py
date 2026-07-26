@@ -391,11 +391,7 @@ def main() -> int:
                     (active_p99 / baseline_p99) - 1.0 if baseline_p99 else 0.0
                 )
                 review_limit = max(int(baseline_p99 * 1.25), baseline_p99 + 5_000)
-                if active_p99 > review_limit:
-                    raise AssertionError(
-                        f"foreground p99 regression exceeds review gate: "
-                        f"baseline={baseline_p99}us active={active_p99}us"
-                    )
+                review_passed = active_p99 <= review_limit
                 report = {
                     "benchmark": "srotara-phase6-maintenance-load-v1",
                     "generated_at_epoch_seconds": int(time.time()),
@@ -419,6 +415,7 @@ def main() -> int:
                         "regression_fraction": regression,
                         "review_threshold_fraction": 0.25,
                         "measurement_noise_allowance_microseconds": 5_000,
+                        "review_passed": review_passed,
                     },
                     "maintenance": {
                         "input_generations": operation.input_generations,
@@ -447,6 +444,11 @@ def main() -> int:
                 if item_errors or status.pending_reclamation:
                     raise RuntimeError("load completed with storage errors")
                 args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                if not review_passed:
+                    raise AssertionError(
+                        f"foreground p99 regression exceeds review gate: "
+                        f"baseline={baseline_p99}us active={active_p99}us"
+                    )
                 return 0
             finally:
                 if process.poll() is None:

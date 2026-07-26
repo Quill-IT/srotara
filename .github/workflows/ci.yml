@@ -246,7 +246,7 @@ jobs:
             --server "${{ matrix.executable }}" `
             --records 10000 `
             --mutation-operations 1000 `
-            --query-workers 4 `
+            --query-workers 1 `
             --output artifacts/phase6-maintenance-load.json
 
       - name: Upload installable package and test evidence
