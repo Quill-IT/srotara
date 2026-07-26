@@ -232,7 +232,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase6-validation-${{ github.sha }}
+          name: phase7-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
