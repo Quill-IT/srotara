@@ -59,7 +59,7 @@ impl DataDirectoryLock {
 
 #[cfg(unix)]
 fn secure_directory(data_dir: &Path, production: bool) -> Result<(), DataDirectoryError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if !production {
         return Ok(());
