@@ -1,4 +1,4 @@
-name: Phase 6 CI
+name: Phase 7 CI
 
 on:
   pull_request:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phase6-ci-${{ github.ref }}
+  group: phase7-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -26,6 +26,11 @@ jobs:
     steps:
       - name: Check out tested commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Python dependency audit runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
 
       - name: Record toolchain
         run: |
@@ -48,6 +53,24 @@ jobs:
         run: |
           cargo install cargo-deny --version 0.19.4 --locked
           cargo deny check
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit --requirement clients/python/requirements.txt
+
+      - name: Repository secret scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: "1"
+
+      - name: Container and workflow configuration scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
 
       - name: Generate server CycloneDX SBOM
         run: |
@@ -76,12 +99,82 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase6-validation-${{ github.sha }}
+          name: phase7-validation-${{ github.sha }}
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
           if-no-files-found: error
           retention-days: 30
+
+  oci:
+    name: Non-root read-only OCI ${{ matrix.arch }} smoke and restart
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out tested commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Python driver runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Generate Python driver
+        run: |
+          python -m pip install --requirement clients/python/requirements.txt
+          pwsh clients/python/generate.ps1
+
+      - name: Build tested OCI image
+        run: docker build --pull --tag srotara:${GITHUB_SHA} .
+
+      - name: Scan tested OCI image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: srotara:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Run as non-root with a read-only root filesystem and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/container-data
+          sudo chown -R 65532:65532 artifacts/container-data
+          cleanup() {
+            docker rm -f srotara-phase7 >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for attempt in first restart; do
+            docker run --detach \
+              --name srotara-phase7 \
+              --network host \
+              --read-only \
+              --user 65532:65532 \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+              --mount type=bind,src="$PWD/config/container-ci.yaml",dst=/etc/srotara/server.yaml,readonly \
+              --mount type=bind,src="$PWD/artifacts/container-data",dst=/var/lib/srotara \
+              srotara:${GITHUB_SHA} \
+              --config /etc/srotara/server.yaml
+            test "$(docker inspect --format '{{.Config.User}}' srotara-phase7)" = "65532:65532"
+            test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' srotara-phase7)" = "true"
+            python clients/python/running_server_smoke.py \
+              --endpoint 127.0.0.1:17777 \
+              --expected-key container-smoke \
+              --shutdown
+            timeout 20 sh -c 'until test "$(docker inspect --format "{{.State.Running}}" srotara-phase7)" = "false"; do sleep 0.1; done'
+            test "$(docker inspect --format '{{.State.ExitCode}}' srotara-phase7)" = "0"
+            docker rm srotara-phase7
+          done
 
   native:
     name: ${{ matrix.label }} native integration and package
@@ -139,7 +232,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase6-validation-${{ github.sha }}
+          name: phase7-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
@@ -249,6 +342,17 @@ jobs:
             --query-workers 1 `
             --output artifacts/phase6-maintenance-load.json
 
+      - name: Phase 7 production TLS, mTLS, authorization, and fairness load gate
+        shell: pwsh
+        run: |
+          python clients/python/security_load.py `
+            --server "${{ matrix.executable }}" `
+            --records 1000 `
+            --reads 1000 `
+            --principals 4 `
+            --workers 2 `
+            --output artifacts/phase7-security-load.json
+
       - name: Upload installable package and test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -264,6 +368,7 @@ jobs:
             artifacts/phase4-query-load.json
             artifacts/phase5-query-batch-load-*.json
             artifacts/phase6-maintenance-load.json
+            artifacts/phase7-security-load.json
             artifacts/integration-test-output.txt
             artifacts/test-diagnostics
           if-no-files-found: warn

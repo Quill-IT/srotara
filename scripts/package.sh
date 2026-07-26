@@ -24,7 +24,19 @@ cp -- "$repository_root/LICENSE" "$staging/"
 cp -- "$repository_root/THIRD_PARTY_NOTICES.md" "$staging/"
 cp -- "$repository_root/README.md" "$staging/"
 cp -- "$repository_root/config/srotara.example.yaml" "$staging/"
-cp -- "$repository_root/docs/platform-support.md" "$staging/"
+cp -- "$repository_root/config/srotara.production.example.yaml" "$staging/"
+mkdir -p "$staging/docs"
+for document in \
+  installation.md \
+  operations.md \
+  platform-support.md \
+  production-security.md \
+  storage-format-v1.md \
+  upgrade-compatibility.md
+do
+  cp -- "$repository_root/docs/$document" "$staging/docs/"
+done
+cp -R -- "$repository_root/operations" "$staging/"
 if [ -d "$repository_root/artifacts/sbom" ]; then
   cp -R -- "$repository_root/artifacts/sbom" "$staging/"
 fi

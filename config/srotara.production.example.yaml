@@ -1,0 +1,68 @@
+# Replace every certificate path and credential digest before use.
+config_version: 1
+mode: production
+node_id: production-node-1
+data_dir: /var/lib/srotara
+grpc:
+  listen: 0.0.0.0:7777
+  max_decoding_message_bytes: 8388608
+  max_encoding_message_bytes: 8388608
+  max_concurrent_requests: 2048
+  request_timeout_ms: 30000
+  tls:
+    enabled: true
+    certificate_path: /run/secrets/srotara/tls.crt
+    private_key_path: /run/secrets/srotara/tls.key
+    client_ca_path: /run/secrets/srotara/client-ca.crt
+admin_grpc:
+  listen: 127.0.0.1:7778
+  max_decoding_message_bytes: 8388608
+  max_encoding_message_bytes: 8388608
+  max_concurrent_requests: 256
+  request_timeout_ms: 30000
+  tls:
+    enabled: true
+    certificate_path: /run/secrets/srotara/tls.crt
+    private_key_path: /run/secrets/srotara/tls.key
+    client_ca_path: /run/secrets/srotara/admin-client-ca.crt
+security:
+  authentication_required: true
+  reflection_enabled: false
+  max_bulk_items: 100000
+  max_bulk_bytes: 268435456
+  principals:
+    - id: application-writer
+      tenant: tenant-a
+      role: writer
+      # SHA-256 of a random token loaded into the client from its secret manager.
+      bearer_token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      requests_per_second: 10000
+    - id: platform-admin
+      tenant: platform
+      role: admin
+      # SHA-256 of the DER-encoded administrator client certificate.
+      client_certificate_sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+      requests_per_second: 1000
+storage:
+  recovery_log_bytes: 268435456
+  primary_delta_bytes: 268435456
+  flush_interval_ms: 50
+  compaction_generation_trigger: 8
+  compaction_max_input_bytes: 17179869184
+  compaction_memory_budget_bytes: 268435456
+  compaction_io_bytes_per_second: 0
+  compaction_cpu_yield_documents: 4096
+  minimum_free_disk_bytes: 1073741824
+  emergency_reserve_bytes: 268435456
+query:
+  max_batch_queries: 256
+  max_batch_parallelism: 16
+  global_batch_parallelism: 64
+  response_chunk_documents: 256
+  response_channel_capacity: 32
+  default_item_timeout_ms: 30000
+shutdown_grace_ms: 30000
+log:
+  filter: info
+  json: true
+collections: []

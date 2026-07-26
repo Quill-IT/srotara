@@ -1,4 +1,4 @@
-name: Phase 6 nightly maintenance and lifecycle soak
+name: Phase 7 nightly secure production and maintenance soak
 
 on:
   schedule:
@@ -29,12 +29,20 @@ on:
         description: Mixed-query/write/compaction soak duration
         required: false
         default: "86400"
+      security_records:
+        description: Documents in the production TLS/auth workload
+        required: false
+        default: "100000"
+      security_reads:
+        description: Reads in the production TLS/auth workload
+        required: false
+        default: "100000"
 
 permissions:
   contents: read
 
 concurrency:
-  group: phase6-nightly
+  group: phase7-nightly
   cancel-in-progress: false
 
 jobs:
@@ -49,6 +57,8 @@ jobs:
       MAINTENANCE_RECORDS: ${{ inputs.maintenance_records || '1000000' }}
       MAINTENANCE_MUTATIONS: ${{ inputs.maintenance_mutations || '10000000' }}
       MAINTENANCE_SOAK_SECONDS: ${{ inputs.maintenance_soak_seconds || '86400' }}
+      SECURITY_RECORDS: ${{ inputs.security_records || '100000' }}
+      SECURITY_READS: ${{ inputs.security_reads || '100000' }}
     steps:
       - name: Check out tested commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -104,6 +114,16 @@ jobs:
       - name: Frozen primary-index layout benchmark
         run: target/release/primary-layout-bench --output artifacts/phase1-primary-layout.json
 
+      - name: Phase 7 production TLS, mTLS, authorization, and principal fairness
+        run: |
+          python clients/python/security_load.py \
+            --server target/release/srotara-server \
+            --records "$SECURITY_RECORDS" \
+            --reads "$SECURITY_READS" \
+            --principals 16 \
+            --workers 8 \
+            --output artifacts/phase7-security-nightly.json
+
       - name: Phase 6 ten-million-mutation and 24-hour mixed maintenance soak
         run: |
           python clients/python/maintenance_load.py \
@@ -118,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase1-nightly-${{ github.sha }}-${{ github.run_id }}
+          name: phase7-nightly-${{ github.sha }}-${{ github.run_id }}
           path: artifacts
           if-no-files-found: warn
           retention-days: 30

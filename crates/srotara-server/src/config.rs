@@ -34,6 +34,12 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// gRPC transport configuration.
     pub grpc: GrpcConfig,
+    /// Physically separate administration listener. Required in production.
+    #[serde(default)]
+    pub admin_grpc: Option<GrpcConfig>,
+    /// Authentication, authorization, and transport exposure policy.
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Mmap-native mutable storage configuration.
     #[serde(default)]
     pub storage: StorageConfig,
@@ -156,16 +162,91 @@ pub struct GrpcConfig {
     pub max_concurrent_requests: usize,
     /// Server-side request timeout.
     pub request_timeout_ms: u64,
-    /// TLS configuration placeholder.
+    /// TLS server identity and optional client-certificate policy.
     pub tls: TlsConfig,
 }
 
-/// TLS configuration placeholder for the production-security phase.
+/// TLS server identity and trust configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Whether TLS should be used.
     pub enabled: bool,
+    /// PEM certificate chain presented by the server.
+    #[serde(default)]
+    pub certificate_path: Option<PathBuf>,
+    /// PEM private key matching `certificate_path`.
+    #[serde(default)]
+    pub private_key_path: Option<PathBuf>,
+    /// PEM trust roots for client certificates. Presence enables mTLS.
+    #[serde(default)]
+    pub client_ca_path: Option<PathBuf>,
+}
+
+/// One authenticated identity and its least-privilege role.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalConfig {
+    /// Stable, non-secret identity used in policy and audit events.
+    pub id: String,
+    /// Tenant identity propagated into request context.
+    pub tenant: String,
+    /// Role granted to this principal.
+    pub role: Role,
+    /// Lowercase SHA-256 of a bearer token; the clear token is never configured.
+    #[serde(default)]
+    pub bearer_token_sha256: Option<String>,
+    /// Lowercase SHA-256 of the client certificate DER encoding.
+    #[serde(default)]
+    pub client_certificate_sha256: Option<String>,
+    /// Fixed-window RPC admission limit for this principal.
+    #[serde(default = "default_principal_requests_per_second")]
+    pub requests_per_second: u32,
+}
+
+/// Deny-by-default public API role.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Read documents and execute queries.
+    Reader,
+    /// Reader permissions plus document mutations.
+    Writer,
+    /// Full control-plane and data-plane permissions.
+    Admin,
+}
+
+/// Production security and API exposure policy.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Require an authenticated principal for every non-health RPC.
+    #[serde(default)]
+    pub authentication_required: bool,
+    /// Allow server reflection. Production validation rejects this setting.
+    #[serde(default)]
+    pub reflection_enabled: bool,
+    /// Known bearer-token or mTLS identities.
+    #[serde(default)]
+    pub principals: Vec<PrincipalConfig>,
+    /// Maximum items accepted by one client-streaming document upload.
+    #[serde(default = "default_max_bulk_items")]
+    pub max_bulk_items: usize,
+    /// Maximum encoded input bytes accepted by one document upload stream.
+    #[serde(default = "default_max_bulk_bytes")]
+    pub max_bulk_bytes: usize,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            authentication_required: false,
+            reflection_enabled: false,
+            principals: Vec::new(),
+            max_bulk_items: default_max_bulk_items(),
+            max_bulk_bytes: default_max_bulk_bytes(),
+        }
+    }
 }
 
 /// Structured log settings.
@@ -185,6 +266,8 @@ pub struct ValidatedConfig {
     pub source: ServerConfig,
     /// Parsed gRPC listen address.
     pub listen: SocketAddr,
+    /// Parsed administration listen address.
+    pub admin_listen: Option<SocketAddr>,
 }
 
 /// Configuration loading or validation failure.
@@ -213,9 +296,24 @@ pub enum ConfigError {
     /// Production mode requires TLS.
     #[error("production mode requires TLS")]
     ProductionRequiresTls,
-    /// TLS is not implemented in Phase 0.
-    #[error("TLS configuration is reserved for the production-security phase")]
-    TlsUnavailable,
+    /// A TLS identity or trust setting is incomplete.
+    #[error("TLS requires certificate_path and private_key_path when enabled")]
+    IncompleteTls,
+    /// TLS paths were supplied while TLS is disabled.
+    #[error("TLS paths require enabled: true")]
+    DisabledTlsHasPaths,
+    /// Production mode requires a physically separate administration listener.
+    #[error("production mode requires a distinct admin_grpc listener")]
+    ProductionRequiresAdminListener,
+    /// Production mode requires configured authentication identities.
+    #[error("production mode requires authentication and at least one admin principal")]
+    ProductionRequiresAuthentication,
+    /// Reflection is deliberately unavailable in production.
+    #[error("gRPC reflection is restricted to development mode")]
+    ProductionReflection,
+    /// An authentication principal or credential digest is malformed or duplicated.
+    #[error("invalid security principal configuration")]
+    InvalidPrincipal,
     /// A bounded numeric setting is invalid.
     #[error("{field} must be between {minimum} and {maximum}, got {actual}")]
     OutOfRange {
@@ -264,41 +362,61 @@ impl ServerConfig {
             .listen
             .parse::<SocketAddr>()
             .map_err(|error| ConfigError::InvalidListen(error.to_string()))?;
+        let admin_listen = self
+            .admin_grpc
+            .as_ref()
+            .map(|grpc| {
+                grpc.listen
+                    .parse::<SocketAddr>()
+                    .map_err(|error| ConfigError::InvalidListen(error.to_string()))
+            })
+            .transpose()?;
 
         if !self.grpc.tls.enabled && !listen.ip().is_loopback() {
+            return Err(ConfigError::RemotePlaintext);
+        }
+        if let (Some(admin), Some(admin_listen)) = (&self.admin_grpc, admin_listen)
+            && !admin.tls.enabled
+            && !admin_listen.ip().is_loopback()
+        {
             return Err(ConfigError::RemotePlaintext);
         }
         if self.mode == Mode::Production && !self.grpc.tls.enabled {
             return Err(ConfigError::ProductionRequiresTls);
         }
-        if self.grpc.tls.enabled {
-            return Err(ConfigError::TlsUnavailable);
+        validate_tls(&self.grpc.tls)?;
+        if let Some(admin) = &self.admin_grpc {
+            validate_tls(&admin.tls)?;
+        }
+        if self.mode == Mode::Production {
+            let Some(admin) = &self.admin_grpc else {
+                return Err(ConfigError::ProductionRequiresAdminListener);
+            };
+            let Some(admin_address) = admin_listen else {
+                return Err(ConfigError::ProductionRequiresAdminListener);
+            };
+            if !admin.tls.enabled || (admin_address == listen && listen.port() != 0) {
+                return Err(ConfigError::ProductionRequiresAdminListener);
+            }
+            if !self.security.authentication_required
+                || !self
+                    .security
+                    .principals
+                    .iter()
+                    .any(|principal| principal.role == Role::Admin)
+            {
+                return Err(ConfigError::ProductionRequiresAuthentication);
+            }
+            if self.security.reflection_enabled {
+                return Err(ConfigError::ProductionReflection);
+            }
         }
 
-        validate_range(
-            "grpc.max_decoding_message_bytes",
-            self.grpc.max_decoding_message_bytes as u64,
-            1024,
-            64 * 1024 * 1024,
-        )?;
-        validate_range(
-            "grpc.max_encoding_message_bytes",
-            self.grpc.max_encoding_message_bytes as u64,
-            1024,
-            64 * 1024 * 1024,
-        )?;
-        validate_range(
-            "grpc.max_concurrent_requests",
-            self.grpc.max_concurrent_requests as u64,
-            1,
-            65_535,
-        )?;
-        validate_range(
-            "grpc.request_timeout_ms",
-            self.grpc.request_timeout_ms,
-            1,
-            300_000,
-        )?;
+        validate_grpc("grpc", &self.grpc)?;
+        if let Some(admin) = &self.admin_grpc {
+            validate_grpc("admin_grpc", admin)?;
+        }
+        validate_security(&self.security)?;
         validate_range(
             "storage.recovery_log_bytes",
             self.storage.recovery_log_bytes as u64,
@@ -438,8 +556,104 @@ impl ServerConfig {
         Ok(ValidatedConfig {
             source: self,
             listen,
+            admin_listen,
         })
     }
+}
+
+fn validate_tls(tls: &TlsConfig) -> Result<(), ConfigError> {
+    if tls.enabled {
+        if tls.certificate_path.is_none() || tls.private_key_path.is_none() {
+            return Err(ConfigError::IncompleteTls);
+        }
+    } else if tls.certificate_path.is_some()
+        || tls.private_key_path.is_some()
+        || tls.client_ca_path.is_some()
+    {
+        return Err(ConfigError::DisabledTlsHasPaths);
+    }
+    Ok(())
+}
+
+fn validate_grpc(prefix: &'static str, grpc: &GrpcConfig) -> Result<(), ConfigError> {
+    let fields = match prefix {
+        "grpc" => (
+            "grpc.max_decoding_message_bytes",
+            "grpc.max_encoding_message_bytes",
+            "grpc.max_concurrent_requests",
+            "grpc.request_timeout_ms",
+        ),
+        _ => (
+            "admin_grpc.max_decoding_message_bytes",
+            "admin_grpc.max_encoding_message_bytes",
+            "admin_grpc.max_concurrent_requests",
+            "admin_grpc.request_timeout_ms",
+        ),
+    };
+    validate_range(
+        fields.0,
+        grpc.max_decoding_message_bytes as u64,
+        1024,
+        64 * 1024 * 1024,
+    )?;
+    validate_range(
+        fields.1,
+        grpc.max_encoding_message_bytes as u64,
+        1024,
+        64 * 1024 * 1024,
+    )?;
+    validate_range(fields.2, grpc.max_concurrent_requests as u64, 1, 65_535)?;
+    validate_range(fields.3, grpc.request_timeout_ms, 1, 300_000)
+}
+
+fn validate_security(security: &SecurityConfig) -> Result<(), ConfigError> {
+    validate_range(
+        "security.max_bulk_items",
+        security.max_bulk_items as u64,
+        1,
+        1_000_000,
+    )?;
+    validate_range(
+        "security.max_bulk_bytes",
+        security.max_bulk_bytes as u64,
+        1_024,
+        4 * 1024 * 1024 * 1024,
+    )?;
+    let mut ids = BTreeSet::new();
+    let mut credentials = BTreeSet::new();
+    for principal in &security.principals {
+        let valid_identity = !principal.id.is_empty()
+            && principal.id.len() <= 128
+            && !principal.tenant.is_empty()
+            && principal.tenant.len() <= 128
+            && principal
+                .id
+                .bytes()
+                .chain(principal.tenant.bytes())
+                .all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':')
+                });
+        let digests = [
+            principal.bearer_token_sha256.as_deref(),
+            principal.client_certificate_sha256.as_deref(),
+        ];
+        if !valid_identity
+            || !ids.insert(principal.id.clone())
+            || principal.requests_per_second == 0
+            || digests.iter().all(Option::is_none)
+        {
+            return Err(ConfigError::InvalidPrincipal);
+        }
+        for digest in digests.into_iter().flatten() {
+            if digest.len() != 64
+                || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !credentials.insert(digest.to_ascii_lowercase())
+            {
+                return Err(ConfigError::InvalidPrincipal);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_range(
@@ -515,6 +729,18 @@ const fn default_batch_item_timeout_ms() -> u64 {
     30_000
 }
 
+const fn default_principal_requests_per_second() -> u32 {
+    10_000
+}
+
+const fn default_max_bulk_items() -> usize {
+    100_000
+}
+
+const fn default_max_bulk_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,8 +757,15 @@ mod tests {
                 max_encoding_message_bytes: 4 * 1024 * 1024,
                 max_concurrent_requests: 1_024,
                 request_timeout_ms: 30_000,
-                tls: TlsConfig { enabled: false },
+                tls: TlsConfig {
+                    enabled: false,
+                    certificate_path: None,
+                    private_key_path: None,
+                    client_ca_path: None,
+                },
             },
+            admin_grpc: None,
+            security: SecurityConfig::default(),
             storage: StorageConfig::default(),
             query: QueryConfig::default(),
             shutdown_grace_ms: 5_000,
@@ -572,6 +805,46 @@ mod tests {
     }
 
     #[test]
+    fn accepts_fail_closed_production_security() {
+        let mut config = valid();
+        config.mode = Mode::Production;
+        config.grpc.tls = test_tls();
+        config.admin_grpc = Some(GrpcConfig {
+            listen: "127.0.0.1:1".to_owned(),
+            tls: test_tls(),
+            ..config.grpc.clone()
+        });
+        config.security.authentication_required = true;
+        config.security.principals.push(PrincipalConfig {
+            id: "operations".to_owned(),
+            tenant: "platform".to_owned(),
+            role: Role::Admin,
+            bearer_token_sha256: Some("11".repeat(32)),
+            client_certificate_sha256: None,
+            requests_per_second: 1_000,
+        });
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_production_reflection_and_missing_admin_identity() {
+        let mut config = valid();
+        config.mode = Mode::Production;
+        config.grpc.tls = test_tls();
+        config.admin_grpc = Some(GrpcConfig {
+            listen: "127.0.0.1:1".to_owned(),
+            tls: test_tls(),
+            ..config.grpc.clone()
+        });
+        config.security.authentication_required = true;
+        config.security.reflection_enabled = true;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ProductionRequiresAuthentication)
+        ));
+    }
+
+    #[test]
     fn rejects_unknown_yaml_fields() {
         let yaml = r#"
 config_version: 1
@@ -593,5 +866,14 @@ log:
 unexpected: true
 "#;
         assert!(serde_yaml::from_str::<ServerConfig>(yaml).is_err());
+    }
+
+    fn test_tls() -> TlsConfig {
+        TlsConfig {
+            enabled: true,
+            certificate_path: Some(PathBuf::from("server.pem")),
+            private_key_path: Some(PathBuf::from("server.key")),
+            client_ca_path: None,
+        }
     }
 }

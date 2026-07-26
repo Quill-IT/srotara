@@ -1,8 +1,9 @@
 # Srotara
 
-Srotara is a source-available, mmap-native cache engine written in Rust. The current Phase 6
+Srotara is a source-available, mmap-native cache engine written in Rust. The current Phase 7
 foundation includes typed documents, primary and secondary indexes, correlated parallel queries,
-manifest-driven compaction, corruption isolation, and operational recovery.
+manifest-driven compaction, corruption isolation, operational recovery, and a fail-closed
+production security/release profile.
 
 The server and core-engine source are licensed under the Server Side Public License,
 Version 1 (SSPL v1.0). This project is source-available and is not described as OSI open
@@ -34,12 +35,18 @@ source.
 - Manifest-driven record/index compaction with bounded maintenance admission and disk headroom
 - Secondary-index quarantine and online rebuild while primary reads continue
 - Public flush, compact, rebuild, and maintenance-status gRPC operations
+- TLS and mTLS transport, bearer/certificate identities, reader/writer/admin roles, and safe audit
+  events
+- Separate data and administration listeners with per-principal and bulk-stream quotas
+- Non-root read-only-root OCI image definitions for Linux amd64/arm64
+- Windows x64, Linux x64 GNU/musl, checksums, SBOM, provenance, dashboard, and alert definitions
 
 Phase 4 added typed range/residual predicates, TTL cleanup, deterministic document-ID ordering, and
 integrity-bound stateless cursors. Phase 5 added bounded, completion-ordered correlated query
 batches over gRPC server streaming. Phase 6 adds manifest compaction, mapped-view retirement,
-secondary quarantine/rebuild, and crash-idempotent reclamation. The engine does not introduce a
-heap-wide canonical key map.
+secondary quarantine/rebuild, and crash-idempotent reclamation. Phase 7 adds production
+TLS/mTLS/authentication, role authorization, quota isolation, operational packaging, and release
+attestations. The engine does not introduce a heap-wide canonical key map.
 
 ## Build
 
@@ -65,6 +72,10 @@ cargo run --locked --bin srotara-server -- --config config/srotara.example.yaml
 The example binds only to `127.0.0.1`. Plaintext listeners on non-loopback interfaces are
 rejected. Send `Ctrl+C` for graceful shutdown.
 
+Production starts from `config/srotara.production.example.yaml` and requires TLS, authentication,
+an administrator identity, and a distinct administration listener. See
+`docs/production-security.md` before exposing a listener.
+
 Version diagnostics:
 
 ```text
@@ -81,6 +92,7 @@ cargo test -p srotara-server --test lifecycle --locked
 cargo test -p srotara-server --test catalog --locked
 cargo test -p srotara-server --test documents --locked -- --test-threads=4
 cargo test -p srotara-server --test maintenance --locked -- --test-threads=4
+cargo test -p srotara-server --test production_security --locked
 cargo test -p srotara-storage --test golden --locked
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```
@@ -123,5 +135,6 @@ python clients/python/document_load.py \
   --output artifacts/phase2-document-load.json
 ```
 
-See `docs/storage-format-v1.md`, `docs/platform-support.md`, and the accepted architecture
-decisions under `docs/adr/`.
+See `docs/installation.md`, `docs/production-security.md`, `docs/operations.md`,
+`docs/upgrade-compatibility.md`, `docs/storage-format-v1.md`, `docs/platform-support.md`, and the
+accepted architecture decisions under `docs/adr/`.

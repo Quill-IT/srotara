@@ -32,7 +32,8 @@ use tonic::{Code, Request, Response, Status};
 use tracing::info;
 use uuid::Uuid;
 
-use crate::config::QueryConfig;
+use crate::config::{QueryConfig, Role};
+use crate::security::{authorize, authorize_admin_plane};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -52,6 +53,8 @@ pub struct ServiceState {
     batch_queries_in_flight: Arc<AtomicU64>,
     maintenance_permits: Arc<Semaphore>,
     maintenance_operations: Arc<Mutex<HashMap<String, api::StorageMaintenanceOperation>>>,
+    max_bulk_items: usize,
+    max_bulk_bytes: usize,
 }
 
 impl ServiceState {
@@ -62,6 +65,8 @@ impl ServiceState {
         catalog: Arc<Catalog>,
         document_engine: Arc<DocumentEngine>,
         query_config: QueryConfig,
+        max_bulk_items: usize,
+        max_bulk_bytes: usize,
     ) -> Self {
         let global_batch_parallelism = query_config.global_batch_parallelism;
         Self {
@@ -78,6 +83,8 @@ impl ServiceState {
             batch_queries_in_flight: Arc::new(AtomicU64::new(0)),
             maintenance_permits: Arc::new(Semaphore::new(1)),
             maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
+            max_bulk_items,
+            max_bulk_bytes,
         }
     }
 
@@ -160,6 +167,7 @@ impl LifecycleService for ServiceState {
         &self,
         request: Request<api::GetServerInfoRequest>,
     ) -> Result<Response<api::ServerInfo>, Status> {
+        authorize(&request, Role::Reader, "lifecycle.server_info")?;
         let request_id = self.request_id(&request);
         info!(request_id, rpc = "GetServerInfo", "request_completed");
         Ok(self.response(
@@ -205,6 +213,7 @@ impl LifecycleService for ServiceState {
         &self,
         request: Request<api::HealthRequest>,
     ) -> Result<Response<api::HealthResponse>, Status> {
+        authorize(&request, Role::Reader, "lifecycle.liveness")?;
         let request_id = self.request_id(&request);
         Ok(self.response(
             api::HealthResponse {
@@ -221,6 +230,7 @@ impl LifecycleService for ServiceState {
         &self,
         request: Request<api::HealthRequest>,
     ) -> Result<Response<api::HealthResponse>, Status> {
+        authorize(&request, Role::Reader, "lifecycle.readiness")?;
         let request_id = self.request_id(&request);
         let ready = self.is_ready();
         let response = api::HealthResponse {
@@ -240,6 +250,8 @@ impl LifecycleService for ServiceState {
         &self,
         request: Request<api::ShutdownRequest>,
     ) -> Result<Response<api::ShutdownResponse>, Status> {
+        authorize_admin_plane(&request)?;
+        authorize(&request, Role::Admin, "lifecycle.shutdown")?;
         let request_id = self.request_id(&request);
         let reason = request.get_ref().reason.clone();
         self.mark_not_ready();
@@ -261,6 +273,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::CreateCollectionRequest>,
     ) -> Result<Response<api::CollectionResponse>, Status> {
+        authorize(&request, Role::Admin, "collection.create")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let definition = collection_definition(input.collection).map_err(|reason| {
@@ -298,6 +311,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::GetCollectionRequest>,
     ) -> Result<Response<api::CollectionResponse>, Status> {
+        authorize(&request, Role::Admin, "collection.get")?;
         let request_id = self.request_id(&request);
         let name = request.into_inner().name;
         let descriptor = self
@@ -316,6 +330,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::ListCollectionsRequest>,
     ) -> Result<Response<api::ListCollectionsResponse>, Status> {
+        authorize(&request, Role::Admin, "collection.list")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let page_size = if input.page_size == 0 {
@@ -356,6 +371,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::UpdateCollectionExpirationRequest>,
     ) -> Result<Response<api::CollectionResponse>, Status> {
+        authorize(&request, Role::Admin, "collection.update_expiration")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let expiration = expiration_policy(input.expiration).map_err(|reason| {
@@ -390,6 +406,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::DeleteCollectionRequest>,
     ) -> Result<Response<api::CollectionOperation>, Status> {
+        authorize(&request, Role::Admin, "collection.delete")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let operation = self
@@ -407,6 +424,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::GetCollectionOperationRequest>,
     ) -> Result<Response<api::CollectionOperation>, Status> {
+        authorize(&request, Role::Admin, "collection.operation.get")?;
         let request_id = self.request_id(&request);
         let operation_id = request.into_inner().operation_id;
         let operation = self
@@ -422,6 +440,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::GetCollectionStatusRequest>,
     ) -> Result<Response<api::CollectionStatus>, Status> {
+        authorize(&request, Role::Admin, "collection.status.get")?;
         let request_id = self.request_id(&request);
         let name = request.into_inner().name;
         let catalog_name = name.clone();
@@ -471,6 +490,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::GetStorageStatusRequest>,
     ) -> Result<Response<api::StorageStatus>, Status> {
+        authorize(&request, Role::Admin, "storage.status.get")?;
         let request_id = self.request_id(&request);
         let status = self
             .catalog_call(&request_id, Catalog::storage_status)
@@ -499,6 +519,7 @@ impl CollectionService for ServiceState {
         request: Request<api::StartStorageMaintenanceRequest>,
     ) -> Result<Response<api::StorageMaintenanceOperation>, Status> {
         const MAX_RETAINED_OPERATIONS: usize = 4_096;
+        authorize(&request, Role::Admin, "storage.maintenance.start")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let kind = api::StorageMaintenanceKind::try_from(input.kind).map_err(|_| {
@@ -619,6 +640,7 @@ impl CollectionService for ServiceState {
         &self,
         request: Request<api::GetStorageMaintenanceRequest>,
     ) -> Result<Response<api::StorageMaintenanceOperation>, Status> {
+        authorize(&request, Role::Admin, "storage.maintenance.get")?;
         let request_id = self.request_id(&request);
         let operation_id = request.into_inner().operation_id;
         let mut operation = self
@@ -658,6 +680,7 @@ impl DocumentService for ServiceState {
         &self,
         request: Request<api::PutDocumentRequest>,
     ) -> Result<Response<api::DocumentResponse>, Status> {
+        authorize(&request, Role::Writer, "document.put")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let collection = input.collection;
@@ -698,6 +721,7 @@ impl DocumentService for ServiceState {
         &self,
         request: Request<tonic::Streaming<api::PutDocumentItem>>,
     ) -> Result<Response<Self::PutDocumentsStream>, Status> {
+        authorize(&request, Role::Writer, "document.put_stream")?;
         let request_id = self.request_id(&request);
         let mut input = request.into_inner();
         let state = self.clone();
@@ -705,7 +729,8 @@ impl DocumentService for ServiceState {
         let output = async_stream::stream! {
             let mut item_ids = HashSet::new();
             let mut item_id_order = VecDeque::new();
-            let mut item_count = 0_u64;
+            let mut item_count = 0_usize;
+            let mut input_bytes = 0_usize;
             loop {
                 let item = match input.message().await {
                     Ok(Some(item)) => item,
@@ -716,6 +741,17 @@ impl DocumentService for ServiceState {
                     }
                 };
                 item_count = item_count.saturating_add(1);
+                input_bytes = input_bytes.saturating_add(item.encoded_len());
+                if item_count > state.max_bulk_items || input_bytes > state.max_bulk_bytes {
+                    yield Err(typed_status(
+                        Code::ResourceExhausted,
+                        api::ErrorCode::ResourceExhausted,
+                        "bulk stream quota exceeded",
+                        output_request_id.clone(),
+                        false,
+                    ));
+                    break;
+                }
                 let item_id = item.item_id;
                 if !valid_correlation_id(&item_id) || !item_ids.insert(item_id.clone()) {
                     yield Ok(api::PutDocumentResult {
@@ -798,6 +834,7 @@ impl DocumentService for ServiceState {
                 request_id = output_request_id,
                 operation = "put_documents",
                 item_count,
+                input_bytes,
                 "stream_completed"
             );
         };
@@ -808,6 +845,7 @@ impl DocumentService for ServiceState {
         &self,
         request: Request<api::GetDocumentRequest>,
     ) -> Result<Response<api::DocumentResponse>, Status> {
+        authorize(&request, Role::Reader, "document.get")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let collection = input.collection;
@@ -833,6 +871,7 @@ impl DocumentService for ServiceState {
         &self,
         request: Request<api::BatchGetDocumentsRequest>,
     ) -> Result<Response<api::BatchGetDocumentsResponse>, Status> {
+        authorize(&request, Role::Reader, "document.batch_get")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         if input.items.is_empty() || input.items.len() > srotara_engine::MAX_BATCH_ITEMS {
@@ -904,6 +943,7 @@ impl DocumentService for ServiceState {
         &self,
         request: Request<api::DeleteDocumentRequest>,
     ) -> Result<Response<api::DeleteDocumentResponse>, Status> {
+        authorize(&request, Role::Writer, "document.delete")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let collection = input.collection;
@@ -940,6 +980,7 @@ impl QueryService for ServiceState {
         &self,
         request: Request<api::ExecuteQueryRequest>,
     ) -> Result<Response<api::QueryResponse>, Status> {
+        authorize(&request, Role::Reader, "query.execute")?;
         let request_id = self.request_id(&request);
         let prepared = prepare_query(request.into_inner()).map_err(|reason| {
             typed_status(
@@ -967,6 +1008,7 @@ impl QueryService for ServiceState {
         &self,
         request: Request<api::ExecuteQueryBatchRequest>,
     ) -> Result<Response<Self::ExecuteQueryBatchStream>, Status> {
+        authorize(&request, Role::Reader, "query.execute_batch")?;
         let request_id = self.request_id(&request);
         let request = request.into_inner();
         validate_batch_request(&request, &self.query_config, &request_id)?;
