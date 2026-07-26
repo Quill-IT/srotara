@@ -2672,6 +2672,7 @@ fn reclaim_obsolete_auxiliary_files(
             continue;
         };
         let recovery = name.starts_with("recovery-g") && name.ends_with(".srt");
+        let interrupted_temporary = name.starts_with('.') && name.contains(".tmp-");
         let delta = [
             "primary-delta-g",
             "document-delta-g",
@@ -2680,7 +2681,8 @@ fn reclaim_obsolete_auxiliary_files(
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix));
-        let obsolete = (recovery && !name.contains(&active_generation_marker))
+        let obsolete = interrupted_temporary
+            || (recovery && !name.contains(&active_generation_marker))
             || (delta && (!preserve_active_deltas || !name.contains(&active_generation_marker)));
         if obsolete
             && let Err(error) = remove_reclaimable_file(&entry.path())

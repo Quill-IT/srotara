@@ -12,6 +12,8 @@ use srotara_testkit::{TestServer, TestServerOptions};
 use tempfile::tempdir;
 use tonic::transport::Channel;
 
+static STORAGE_STRESS_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn definition() -> catalog::CollectionDefinition {
     use catalog::{Cardinality, FieldDefinition, IndexDefinition, IndexType, ValueType};
     catalog::CollectionDefinition {
@@ -413,6 +415,7 @@ async fn corrupt_secondary_is_quarantined_while_primary_reads_and_online_rebuild
 
 #[tokio::test]
 async fn compaction_crash_boundaries_recover_one_complete_manifest_and_reclaim_orphans() {
+    let _stress = STORAGE_STRESS_GUARD.lock().await;
     let mut faults = Vec::new();
     for kind in [
         "record",
@@ -482,7 +485,7 @@ async fn compaction_crash_boundaries_recover_one_complete_manifest_and_reclaim_o
             .await
             .expect("accepted crashing compaction");
         drop(collections);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut interval = tokio::time::interval(Duration::from_millis(10));
         loop {
             assert!(
@@ -512,7 +515,35 @@ async fn compaction_crash_boundaries_recover_one_complete_manifest_and_reclaim_o
             .into_inner();
         assert_eq!(status.sealed_generations, 1, "fault {fault}");
         recovered.shutdown().await.expect("shutdown");
+        let interrupted_temporaries = walk_files(&data_dir)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.') && name.contains(".tmp-"))
+            })
+            .count();
+        assert_eq!(interrupted_temporaries, 0, "fault {fault}");
     }
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }
 
 #[tokio::test]
@@ -695,6 +726,7 @@ async fn deletion_failure_is_reported_without_disabling_writes_and_retries_on_re
 
 #[tokio::test]
 async fn readers_continue_while_compaction_rewrites_and_retires_old_mappings() {
+    let _stress = STORAGE_STRESS_GUARD.lock().await;
     let persistent = tempdir().expect("persistent data");
     let mut limited = options(persistent.path().join("data"));
     limited.compaction_io_bytes_per_second = 512 * 1024;
