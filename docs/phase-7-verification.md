@@ -24,6 +24,8 @@ Phase 7 qualifies Srotara as an experimental public build with a fail-closed pro
 
 `production_security.rs` starts a real process and proves:
 
+- production startup refusal for plaintext, a missing or shared administration listener,
+  anonymous access, a missing administrator identity, and reflection;
 - TLS trusted/untrusted roots and mandatory client-certificate transport;
 - bearer and mTLS authentication success/failure;
 - role authorization and caller-context audit propagation;

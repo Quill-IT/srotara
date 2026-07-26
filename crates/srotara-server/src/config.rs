@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_production_reflection_and_missing_admin_identity() {
+    fn rejects_production_missing_admin_identity() {
         let mut config = valid();
         config.mode = Mode::Production;
         config.grpc.tls = test_tls();
@@ -841,6 +841,32 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::ProductionRequiresAuthentication)
+        ));
+    }
+
+    #[test]
+    fn rejects_production_reflection() {
+        let mut config = valid();
+        config.mode = Mode::Production;
+        config.grpc.tls = test_tls();
+        config.admin_grpc = Some(GrpcConfig {
+            listen: "127.0.0.1:1".to_owned(),
+            tls: test_tls(),
+            ..config.grpc.clone()
+        });
+        config.security.authentication_required = true;
+        config.security.reflection_enabled = true;
+        config.security.principals.push(PrincipalConfig {
+            id: "operations".to_owned(),
+            tenant: "platform".to_owned(),
+            role: Role::Admin,
+            bearer_token_sha256: Some("11".repeat(32)),
+            client_certificate_sha256: None,
+            requests_per_second: 1_000,
+        });
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ProductionReflection)
         ));
     }
 

@@ -28,6 +28,156 @@ const ADMIN_TOKEN: &str = "phase7-admin-token";
 const READER_TOKEN: &str = "phase7-reader-token";
 const QUOTA_TOKEN: &str = "phase7-quota-token";
 
+#[tokio::test]
+async fn production_refuses_insecure_startup_profiles() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let tls = json!({
+        "enabled": true,
+        "certificate_path": root.path().join("unused-server.pem"),
+        "private_key_path": root.path().join("unused-server-key.pem")
+    });
+    let secure_listener = |listen: &str| {
+        json!({
+            "listen": listen,
+            "max_decoding_message_bytes": 65536,
+            "max_encoding_message_bytes": 4194304,
+            "max_concurrent_requests": 256,
+            "request_timeout_ms": 30000,
+            "tls": tls.clone()
+        })
+    };
+    let admin = principal("admin", "platform", "admin", Some(ADMIN_TOKEN), None, 100);
+    let valid_security = json!({
+        "authentication_required": true,
+        "reflection_enabled": false,
+        "principals": [admin]
+    });
+    let base = |case: &str| {
+        json!({
+            "config_version": 1,
+            "mode": "production",
+            "node_id": format!("phase7-refusal-{case}"),
+            "data_dir": root.path().join(format!("data-{case}")),
+            "grpc": secure_listener("127.0.0.1:17777"),
+            "admin_grpc": secure_listener("127.0.0.1:17778"),
+            "security": valid_security.clone(),
+            "shutdown_grace_ms": 5000,
+            "log": { "filter": "info", "json": true },
+            "ready_file": root.path().join(format!("ready-{case}.json")),
+            "collections": []
+        })
+    };
+
+    let mut plaintext = base("plaintext");
+    plaintext["grpc"]["tls"] = json!({ "enabled": false });
+    assert_startup_refused(
+        root.path(),
+        "plaintext",
+        plaintext,
+        "production mode requires TLS",
+    )
+    .await?;
+
+    let mut missing_admin = base("missing-admin");
+    missing_admin
+        .as_object_mut()
+        .expect("object")
+        .remove("admin_grpc");
+    assert_startup_refused(
+        root.path(),
+        "missing-admin",
+        missing_admin,
+        "production mode requires a distinct admin_grpc listener",
+    )
+    .await?;
+
+    let mut shared_admin = base("shared-admin");
+    shared_admin["admin_grpc"]["listen"] = json!("127.0.0.1:17777");
+    assert_startup_refused(
+        root.path(),
+        "shared-admin",
+        shared_admin,
+        "production mode requires a distinct admin_grpc listener",
+    )
+    .await?;
+
+    let mut anonymous = base("anonymous");
+    anonymous["security"] = json!({
+        "authentication_required": false,
+        "reflection_enabled": false,
+        "principals": []
+    });
+    assert_startup_refused(
+        root.path(),
+        "anonymous",
+        anonymous,
+        "production mode requires authentication and at least one admin principal",
+    )
+    .await?;
+
+    let mut missing_admin_identity = base("missing-admin-identity");
+    missing_admin_identity["security"] = json!({
+        "authentication_required": true,
+        "reflection_enabled": false,
+        "principals": [principal(
+            "reader",
+            "tenant-a",
+            "reader",
+            Some(READER_TOKEN),
+            None,
+            100
+        )]
+    });
+    assert_startup_refused(
+        root.path(),
+        "missing-admin-identity",
+        missing_admin_identity,
+        "production mode requires authentication and at least one admin principal",
+    )
+    .await?;
+
+    let mut reflection = base("reflection");
+    reflection["security"]["reflection_enabled"] = json!(true);
+    assert_startup_refused(
+        root.path(),
+        "reflection",
+        reflection,
+        "gRPC reflection is restricted to development mode",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn assert_startup_refused(
+    root: &std::path::Path,
+    case: &str,
+    configuration: serde_json::Value,
+    expected_error: &str,
+) -> Result<(), Box<dyn Error>> {
+    let config_path = root.join(format!("refusal-{case}.yaml"));
+    fs::write(&config_path, serde_yaml::to_string(&configuration)?)?;
+    let output = Command::new(server_binary())
+        .arg("--config")
+        .arg(&config_path)
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    assert_eq!(output.status.code(), Some(2), "{case} unexpectedly started");
+    assert!(output.stdout.is_empty(), "{case} wrote unexpected stdout");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(expected_error),
+        "{case} returned the wrong safe startup error: {stderr}"
+    );
+    assert!(!stderr.contains(&root.display().to_string()));
+    assert!(
+        !configuration["ready_file"]
+            .as_str()
+            .is_some_and(|path| std::path::Path::new(path).exists())
+    );
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct ReadyState {
     grpc_address: String,
