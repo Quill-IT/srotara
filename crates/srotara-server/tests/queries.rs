@@ -180,6 +180,7 @@ async fn execute(
             limit: 1_000,
             explain: true,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect("query")
@@ -403,6 +404,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             limit: 10,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect_err("indexed NaN");
@@ -480,6 +482,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             limit: 10,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect_err("unanchored residual");
@@ -502,6 +505,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
                 limit: 17,
                 explain: false,
                 cursor: cursor.clone(),
+                custom_predicate: None,
             })
             .await
             .expect("page")
@@ -523,6 +527,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             limit: 2,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect("first page")
@@ -539,6 +544,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             limit: 2,
             explain: false,
             cursor: tampered,
+            custom_predicate: None,
         })
         .await
         .expect_err("tampered cursor");
@@ -556,6 +562,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             limit: 2,
             explain: false,
             cursor: first.next_cursor,
+            custom_predicate: None,
         })
         .await
         .expect_err("cross-query cursor");
@@ -695,6 +702,7 @@ async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
             limit: 100,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect_err("quarantined collection");
@@ -783,6 +791,7 @@ async fn corrupt_sealed_range_quarantines_only_affected_collection() {
             limit: 100,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect_err("quarantined range collection");

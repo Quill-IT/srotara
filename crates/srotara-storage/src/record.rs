@@ -220,9 +220,9 @@ impl RecordView<'_> {
     }
 }
 
-impl FieldView<'_> {
+impl<'a> FieldView<'a> {
     /// Exact value bytes.
-    pub fn encoded(&self) -> &[u8] {
+    pub fn encoded(&self) -> &'a [u8] {
         self.encoded
     }
 

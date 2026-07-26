@@ -39,26 +39,27 @@ Relevant established systems and runtimes were reviewed:
 4. Registration rejects every import, unknown export, missing required memory/export, malformed
    signature, digest mismatch, duplicate name/version, unsupported proposal, and policy value
    outside configured bounds. WASI is never linked.
-5. Name plus semantic version identifies an immutable registration. SHA-256 binds the exact module
-   bytes, ABI, declared fields, argument schema, resource policy, tenant, and signature metadata.
+5. Name plus semantic version identifies an immutable collection-bound registration. SHA-256 binds
+   the exact module bytes; mapped metadata separately binds ABI, fields, arguments, resource policy,
+   collection, signer identity, and detached signature bytes.
 6. Canonical module bytes and metadata use Storage Format V1 function files and are accessed through
-   validated read-only mappings. Publication is write-new, flush, validate, and atomic-manifest
-   replacement; published files are never modified in place.
-7. Compilation happens at registration or bounded background recovery, never on an async request
-   executor. A bounded compiled-module cache and bounded per-function instance pool apply global
-   and tenant admission before creating Wasmtime state.
+   validated read-only mappings. Publication is write-new, flush, rename, and re-open validation;
+   deletion appends an immutable tombstone and published files are never modified in place.
+7. Compilation happens on blocking registration/query workers, never on an async request executor.
+   One serialized compile admission gate, a bounded process-wide compiled-module cache, and bounded
+   process-wide instance concurrency apply before creating Wasmtime state.
 8. Each invocation receives fresh or proven-reset memory and a Wasmtime store configured with fuel,
    epoch deadline, stack, linear-memory, table, instance, output, and candidate limits. Traps fail
    the query with a stable safe error by default.
-9. Query planning requires at least one selective indexed predicate before a Wasm predicate unless
-   an explicit bounded-scan policy authorizes the candidate count. Explain and metrics expose
-   candidate count, invocations, fuel, duration, cache hits/misses, traps, timeouts, and rejection.
+9. Query planning requires a positive indexed predicate before a Wasm predicate. Explain exposes
+   predicate candidates/matches; bounded per-version counters expose invocations, candidates,
+   duration, fuel, traps, timeouts, cancellation, and admission rejection.
 
 ## Consequences
 
 - The single-server fast path is unchanged when no Wasm predicate is present. A Wasm query adds no
   network hop and invokes only after local mmap-native index reduction.
-- Function identity includes tenant, normalized name, semantic version, ABI version, and digest;
+- Function identity includes collection, normalized name, semantic version, ABI version, and digest;
   these logical identities remain valid when collections are partitioned. Physical mapped offsets
   are never exposed.
 - Registration and deletion are control-plane operations. Future replication must publish immutable
@@ -72,10 +73,10 @@ Relevant established systems and runtimes were reviewed:
 
 ## Verification
 
-- Golden ABI vectors shared by Rust, AssemblyScript, and another source language.
+- Golden ABI vectors covering scalar, array, null, offsets, corruption, and canonical ordering.
 - Mmap function-file golden, truncation, checksum, wrong-kind, wrong-version, and restart tests.
 - Real-server registration/get/list/delete/version-pinning tests through gRPC.
-- Import/export, digest, signature-policy, undeclared-field, scalar/array/null tests.
+- Import/export, digest, signature-metadata, undeclared-field, scalar/array/null tests.
 - Infinite-loop, memory-growth, deep-stack, huge-output, trap, timeout, cancellation, pool and cache
   exhaustion tests mixed with ordinary key/query traffic.
 - Before/after query workloads across candidate counts, recording throughput, p50/p95/p99/p99.9,

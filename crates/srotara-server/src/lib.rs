@@ -16,10 +16,12 @@ use serde::Serialize;
 use service::ServiceState;
 use srotara_api::v1::collection_service_server::CollectionServiceServer;
 use srotara_api::v1::document_service_server::DocumentServiceServer;
+use srotara_api::v1::function_service_server::FunctionServiceServer;
 use srotara_api::v1::lifecycle_service_server::LifecycleServiceServer;
 use srotara_api::v1::query_service_server::QueryServiceServer;
 use srotara_catalog::{Catalog, CatalogError};
 use srotara_engine::{DocumentEngine, EngineConfig, EngineError};
+use srotara_functions::{FunctionRegistry, FunctionRegistryConfig, RegistryError};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -55,6 +57,9 @@ pub enum ServerError {
     /// Document storage recovery failed.
     #[error("document engine startup failed: {0}")]
     Engine(#[from] EngineError),
+    /// Function registry recovery or sandbox initialization failed.
+    #[error("function registry startup failed: {0}")]
+    Functions(#[from] RegistryError),
     /// TLS, reflection, or authentication state could not be prepared safely.
     #[error("production security configuration could not be loaded")]
     SecurityConfiguration,
@@ -128,6 +133,10 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
             emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
         },
     )?);
+    let function_registry = Arc::new(FunctionRegistry::open(
+        &config.source.data_dir,
+        FunctionRegistryConfig::default(),
+    )?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut flush_shutdown_rx = shutdown_rx.clone();
     let state = ServiceState::new(
@@ -135,9 +144,12 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         shutdown_tx,
         catalog,
         Arc::clone(&document_engine),
+        function_registry,
         config.source.query.clone(),
-        config.source.security.max_bulk_items,
-        config.source.security.max_bulk_bytes,
+        (
+            config.source.security.max_bulk_items,
+            config.source.security.max_bulk_bytes,
+        ),
     );
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
     let flush_engine = Arc::clone(&document_engine);
@@ -301,6 +313,12 @@ async fn serve_admin_listener(
         CollectionServiceServer::new(state.clone())
             .max_decoding_message_size(grpc.max_decoding_message_bytes)
             .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let functions = secured(
+        FunctionServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
         interceptor,
     );
     server_builder(&grpc, tls)?
@@ -308,6 +326,7 @@ async fn serve_admin_listener(
         .add_optional_service(reflection)
         .add_service(lifecycle)
         .add_service(collections)
+        .add_service(functions)
         .serve_with_incoming_shutdown(
             TcpListenerStream::new(listener),
             shutdown_signal(state, shutdown),
@@ -352,6 +371,12 @@ async fn serve_combined_listener(
         QueryServiceServer::new(state.clone())
             .max_decoding_message_size(grpc.max_decoding_message_bytes)
             .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let functions = secured(
+        FunctionServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
         interceptor,
     );
     server_builder(&grpc, tls)?
@@ -361,6 +386,7 @@ async fn serve_combined_listener(
         .add_service(collections)
         .add_service(documents)
         .add_service(queries)
+        .add_service(functions)
         .serve_with_incoming_shutdown(
             TcpListenerStream::new(listener),
             shutdown_signal(state, shutdown),

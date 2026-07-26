@@ -129,6 +129,7 @@ async fn query_count(server: &TestServer, group: &str) -> usize {
             limit: 1_000,
             explain: true,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect("query")
@@ -380,6 +381,7 @@ async fn corrupt_secondary_is_quarantined_while_primary_reads_and_online_rebuild
             limit: 1_000,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect_err("secondary query fails closed");

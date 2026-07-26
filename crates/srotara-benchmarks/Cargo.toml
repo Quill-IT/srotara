@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 srotara-api.workspace = true
 srotara-catalog.workspace = true
+srotara-functions.workspace = true
 srotara-storage.workspace = true
 clap.workspace = true
 hdrhistogram.workspace = true
@@ -17,12 +18,14 @@ rand.workspace = true
 rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 uuid.workspace = true
 xxhash-rust.workspace = true
+wat = "1.240.0"
 
 [lints]
 workspace = true
@@ -42,3 +45,7 @@ path = "src/bin/catalog_load.rs"
 [[bin]]
 name = "primary-layout-bench"
 path = "src/bin/primary_layout_bench.rs"
+
+[[bin]]
+name = "wasm-predicate-load"
+path = "src/bin/wasm_predicate_load.rs"

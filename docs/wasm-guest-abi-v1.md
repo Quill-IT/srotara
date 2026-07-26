@@ -1,22 +1,22 @@
 # Srotara WebAssembly guest ABI V1
 
-## Scope
+## Contract
 
-ABI V1 defines deterministic row-oriented predicate input. A registered module exports:
+A V1 module exports exactly one 32-bit linear memory named `memory` and one function:
 
 ```text
-memory: linear memory
-srotara_predicate_v1(input_offset: i32, input_length: i32) -> i32
+srotara_predicate_v1(frame_offset: i32, frame_length: i32) -> i32
 ```
 
-The host validates that `input_offset + input_length` is within guest memory using checked
-arithmetic. The function returns `0` or `1`. Imports are forbidden, including WASI. Additional
-exports are rejected except for toolchain metadata explicitly allowlisted by registration policy.
+The host currently writes the frame at offset zero. Guests must use the supplied offset rather than
+assuming that value. Return `0` for false and `1` for true. Any other return value fails the query.
+Imports, WASI, and additional exports are rejected at registration.
 
-## Input frame
+All integers are little-endian. Every offset and length is checked before the guest runs. The frame
+is deterministic and contains only fields declared by the immutable function version plus the
+arguments declared by that version.
 
-All integers are unsigned little-endian unless the value type says otherwise. Every offset and
-length is relative to the beginning of the frame.
+## Frame header
 
 | Offset | Size | Meaning |
 |---:|---:|---|
@@ -24,53 +24,84 @@ length is relative to the beginning of the frame.
 | 8 | 2 | ABI major, `1` |
 | 10 | 2 | ABI minor, `0` |
 | 12 | 4 | Exact frame length |
-| 16 | 4 | Document-field entry count |
-| 20 | 4 | Query-argument entry count |
-| 24 | 4 | Entry-table offset |
+| 16 | 4 | Document-field count |
+| 20 | 4 | Query-argument count |
+| 24 | 4 | Entry-table offset, `32` in V1 |
 | 28 | 4 | Value-region offset |
 
-The 32-byte header is followed by document-field entries in ascending declared field-ID order and
-then query arguments in schema order. Duplicate field IDs, unknown flags/types, non-canonical
-ordering, overlap, unaligned offsets, invalid UTF-8, and trailing bytes fail closed.
+The entry table contains all document fields in ascending collection schema-field-ID order,
+followed by arguments in registration order.
 
-Each 16-byte entry contains:
+## Entry
+
+Each entry is 16 bytes:
 
 | Offset | Size | Meaning |
 |---:|---:|---|
-| 0 | 4 | Field ID; zero for positional query arguments |
-| 4 | 2 | Positional argument index; zero for document fields |
-| 6 | 1 | Value type |
-| 7 | 1 | Flags; bit 0 means array, all other bits reserved |
-| 8 | 4 | Value offset |
-| 12 | 4 | Value length |
+| 0 | 4 | Collection schema field ID, or one-based argument ordinal |
+| 4 | 1 | Value type |
+| 5 | 1 | Cardinality: `1` scalar, `2` array |
+| 6 | 2 | Flags: bit 0 is whole-value null; all other bits are reserved |
+| 8 | 4 | Absolute frame offset of the value, or zero for null |
+| 12 | 4 | Encoded value length, or zero for null |
 
-## Value types
+Non-null values occupy the value region contiguously in entry order. Offsets may not overlap, skip
+bytes, point into the entry table, or leave trailing bytes. IDs must be strictly ascending within
+the field section and within the argument section.
 
-| Code | Type | Payload |
+## Types and scalar values
+
+| Code | Type | Scalar encoding |
 |---:|---|---|
-| 0 | null | empty |
-| 1 | boolean | one byte, `0` or `1` |
-| 2 | signed integer | two's-complement `i64` |
-| 3 | floating point | IEEE-754 binary64 bits; NaNs use one canonical quiet-NaN encoding |
-| 4 | decimal | `i128` unscaled value followed by `u32` scale |
-| 5 | timestamp | signed Unix-epoch nanoseconds as `i64` |
-| 6 | UTF-8 string | exact UTF-8 bytes |
-| 7 | bytes | exact bytes |
+| 1 | string | Exact UTF-8 bytes |
+| 2 | int64 | Two's-complement `i64` |
+| 3 | float64 | Canonical IEEE-754 binary64 bits; `-0` becomes `+0` and NaNs are canonical |
+| 4 | decimal | Two's-complement unscaled `i128`; scale is immutable registration metadata |
+| 5 | date | Signed `i32` days from `1970-01-01` |
+| 6 | timestamp | Signed `i64` microseconds from the Unix epoch |
+| 7 | boolean | One byte, exactly `0` or `1` |
+| 8 | bytes | Exact uninterpreted bytes |
 
-An array payload begins with a `u32` element count and a `(count + 1)` table of `u32` offsets,
-followed by element payloads. Offsets are monotonic and relative to the first element byte. Array
-elements have the entry's scalar type and cannot be null in ABI V1. A null whole array uses type
-`null` with the array flag; an empty array has count zero.
+Null is represented by the entry flag, not a separate type. A nullable scalar and a nullable array
+use the same flag. Array elements cannot be null in V1.
 
-## Execution contract
+## Arrays
 
-- The host supplies only fields declared by the pinned function version and authorized for the
-  caller. Missing nullable fields encode as null; missing required fields fail before invocation.
-- Guest memory is fresh or completely overwritten before reuse. The input becomes invalid when the
-  invocation returns or traps.
-- The guest cannot retain host references or call storage. Results are deterministic for identical
-  module bytes, ABI frame, and resource policy.
-- Fuel exhaustion, epoch deadline, memory/table/stack limits, cancellation, traps, and invalid return
-  values fail the query with stable safe errors. Guest trap text is not returned to clients.
-- ABI V1 predicates produce no output buffer. Scoring and projection require separately versioned
-  exports and result encodings before they can be enabled.
+Every array starts with a `u32` element count. Empty arrays are therefore the four bytes encoding
+zero and are distinct from null arrays.
+
+Fixed-width arrays (`int64`, `float64`, `decimal`, `date`, `timestamp`, and `boolean`) append exactly
+`count` scalar encodings after the count.
+
+String and byte arrays append `count` pairs of `(u32 value_relative_offset, u32 length)` followed by
+the element bytes. Each offset is relative to the beginning of the array value, the first offset is
+`4 + count * 8`, and every later offset must equal the end of the prior element. String elements
+must be valid UTF-8. Order and duplicates are preserved.
+
+## Registration and execution
+
+- A function is bound to one collection, semantic version, ABI version, exact SHA-256 module
+  digest, declared field and argument schemas, signature metadata, and resource policy.
+- Registration validates the collection fields, compiles the module off the async executor, and
+  publishes module bytes and metadata as an immutable Storage Format V1 `Function` file.
+- `(name, semantic_version)` can never be reused, even after deletion. Deletion appends an
+  immutable tombstone, so restart cannot resurrect a deleted version. An already pinned in-flight
+  query retains its mapped bytes and compiled module.
+- The host supplies no linker functions. Filesystem, network, clock, randomness, environment,
+  process access, storage access, and undeclared fields are therefore unavailable.
+- Fuel, shared epoch interruption, wall time, linear memory, 512-KiB Wasm stack, input, four-byte
+  output contract, candidate count, compiled-cache size, and instance concurrency are bounded.
+  Trap details and host paths are not returned to clients.
+- Custom predicates execute only after a positive indexed candidate anchor, visibility checks, and
+  built-in residual evaluation. Projection and result limiting happen after the custom predicate.
+
+## Guest-language guidance
+
+C guests can use a freestanding `wasm32` build with no standard library, no entry point, explicit
+memory export, and only `srotara_predicate_v1` exported. Rust guests use `#![no_std]`, `cdylib`, a
+panic-abort profile, and export only the ABI function and memory. AssemblyScript guests must disable
+runtime imports and extra exports. Regardless of language, registration is the authoritative ABI
+validator; source-language claims do not bypass it.
+
+Future batch/column predicates will use a new ABI major or a separately named export. Their addition
+will not change this row-oriented V1 frame.

@@ -7,6 +7,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use chrono::{DateTime, NaiveDate};
 use futures_util::Stream;
 use prost::Message;
 use serde_json::{Map, Number, Value};
@@ -14,6 +15,7 @@ use sha2::{Digest, Sha256};
 use srotara_api::v1 as api;
 use srotara_api::v1::collection_service_server::CollectionService;
 use srotara_api::v1::document_service_server::DocumentService;
+use srotara_api::v1::function_service_server::FunctionService;
 use srotara_api::v1::lifecycle_service_server::LifecycleService;
 use srotara_api::v1::query_service_server::QueryService;
 use srotara_api::{API_VERSION, STORAGE_FORMAT_VERSION};
@@ -21,9 +23,14 @@ use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_engine::{
     CompactionReport, Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput,
-    PrimaryKey, QueryResult,
+    PrimaryKey, QueryResult, RowPredicate,
+};
+use srotara_functions::{
+    AbiCardinality, AbiEntry, AbiValueType, ExecutionLimits, FunctionDescriptor, FunctionError,
+    FunctionField, FunctionRegistry, RegisteredPredicate, RegistryError, encode_input_frame,
 };
 use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
+use srotara_storage::{RecordCardinality, RecordValueType, RecordView};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
@@ -45,6 +52,7 @@ pub struct ServiceState {
     shutdown: watch::Sender<bool>,
     catalog: Arc<Catalog>,
     document_engine: Arc<DocumentEngine>,
+    function_registry: Arc<FunctionRegistry>,
     query_config: QueryConfig,
     batch_permits: Arc<Semaphore>,
     query_batches_total: Arc<AtomicU64>,
@@ -64,9 +72,9 @@ impl ServiceState {
         shutdown: watch::Sender<bool>,
         catalog: Arc<Catalog>,
         document_engine: Arc<DocumentEngine>,
+        function_registry: Arc<FunctionRegistry>,
         query_config: QueryConfig,
-        max_bulk_items: usize,
-        max_bulk_bytes: usize,
+        bulk_limits: (usize, usize),
     ) -> Self {
         let global_batch_parallelism = query_config.global_batch_parallelism;
         Self {
@@ -75,6 +83,7 @@ impl ServiceState {
             shutdown,
             catalog,
             document_engine,
+            function_registry,
             query_config,
             batch_permits: Arc::new(Semaphore::new(global_batch_parallelism)),
             query_batches_total: Arc::new(AtomicU64::new(0)),
@@ -83,8 +92,8 @@ impl ServiceState {
             batch_queries_in_flight: Arc::new(AtomicU64::new(0)),
             maintenance_permits: Arc::new(Semaphore::new(1)),
             maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
-            max_bulk_items,
-            max_bulk_bytes,
+            max_bulk_items: bulk_limits.0,
+            max_bulk_bytes: bulk_limits.1,
         }
     }
 
@@ -159,6 +168,26 @@ impl ServiceState {
             })?;
         result.map_err(|error| engine_status(error, request_id))
     }
+
+    async fn function_call<T, F>(&self, request_id: &str, operation: F) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&FunctionRegistry) -> Result<T, RegistryError> + Send + 'static,
+    {
+        let registry = Arc::clone(&self.function_registry);
+        let result = tokio::task::spawn_blocking(move || operation(&registry))
+            .await
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "function registry worker failed",
+                    request_id.to_owned(),
+                    false,
+                )
+            })?;
+        result.map_err(|error| function_status(error, request_id))
+    }
 }
 
 #[tonic::async_trait]
@@ -201,6 +230,8 @@ impl LifecycleService for ServiceState {
                     "query-streaming-backpressure-v1".to_owned(),
                     "storage-manifest-v1".to_owned(),
                     "storage-maintenance-v1".to_owned(),
+                    "function-admin-v1".to_owned(),
+                    "wasm-row-predicate-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
                 durability_mode: "CACHE_ASYNC".to_owned(),
@@ -672,6 +703,125 @@ impl CollectionService for ServiceState {
 }
 
 #[tonic::async_trait]
+impl FunctionService for ServiceState {
+    async fn register_function(
+        &self,
+        request: Request<api::RegisterFunctionRequest>,
+    ) -> Result<Response<api::FunctionResponse>, Status> {
+        authorize_admin_plane(&request)?;
+        authorize(&request, Role::Admin, "function.register")?;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let mut descriptor = function_descriptor(input.function).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        descriptor.collection_id =
+            validate_function_schema(&self.catalog, &descriptor).map_err(|reason| {
+                typed_status(
+                    Code::InvalidArgument,
+                    api::ErrorCode::InvalidArgument,
+                    reason,
+                    request_id.clone(),
+                    false,
+                )
+            })?;
+        let module = input.wasm_module;
+        let registered = self
+            .function_call(&request_id, move |registry| {
+                registry.register(descriptor, &module)
+            })
+            .await?;
+        Ok(self.response(
+            api::FunctionResponse {
+                function: Some(api_function_descriptor(registered)),
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
+    }
+
+    async fn get_function(
+        &self,
+        request: Request<api::GetFunctionRequest>,
+    ) -> Result<Response<api::FunctionResponse>, Status> {
+        authorize(&request, Role::Admin, "function.get")?;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let descriptor = self
+            .function_call(&request_id, move |registry| {
+                registry.get(&input.name, &input.semantic_version)
+            })
+            .await?;
+        Ok(self.response(
+            api::FunctionResponse {
+                function: Some(api_function_descriptor(descriptor)),
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
+    }
+
+    async fn list_functions(
+        &self,
+        request: Request<api::ListFunctionsRequest>,
+    ) -> Result<Response<api::ListFunctionsResponse>, Status> {
+        authorize(&request, Role::Admin, "function.list")?;
+        let request_id = self.request_id(&request);
+        let limit = match request.get_ref().limit {
+            0 => 100,
+            value if value <= 1_000 => usize::try_from(value).unwrap_or(1_000),
+            _ => {
+                return Err(typed_status(
+                    Code::InvalidArgument,
+                    api::ErrorCode::InvalidArgument,
+                    "function list limit is invalid",
+                    request_id,
+                    false,
+                ));
+            }
+        };
+        let mut functions = self
+            .function_call(&request_id, FunctionRegistry::list)
+            .await?;
+        functions.truncate(limit);
+        Ok(self.response(
+            api::ListFunctionsResponse {
+                functions: functions.into_iter().map(api_function_descriptor).collect(),
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
+    }
+
+    async fn delete_function(
+        &self,
+        request: Request<api::DeleteFunctionRequest>,
+    ) -> Result<Response<api::DeleteFunctionResponse>, Status> {
+        authorize_admin_plane(&request)?;
+        authorize(&request, Role::Admin, "function.delete")?;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        self.function_call(&request_id, move |registry| {
+            registry.delete(&input.name, &input.semantic_version)
+        })
+        .await?;
+        Ok(self.response(
+            api::DeleteFunctionResponse {
+                deleted: true,
+                request_id: request_id.clone(),
+            },
+            &request_id,
+        ))
+    }
+}
+
+#[tonic::async_trait]
 impl DocumentService for ServiceState {
     type PutDocumentsStream =
         Pin<Box<dyn Stream<Item = Result<api::PutDocumentResult, Status>> + Send + 'static>>;
@@ -992,9 +1142,13 @@ impl QueryService for ServiceState {
             )
         })?;
         let include_explain = prepared.include_explain;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let _cancellation_guard = CancellationGuard(Arc::clone(&cancellation));
+        let registry = Arc::clone(&self.function_registry);
+        let catalog = Arc::clone(&self.catalog);
         let result = self
             .engine_call(&request_id, move |engine| {
-                execute_prepared_query(engine, prepared)
+                execute_prepared_query(engine, &registry, &catalog, prepared, cancellation)
             })
             .await?;
         Ok(self.response(
@@ -1033,6 +1187,8 @@ impl QueryService for ServiceState {
             chunk_documents: self.query_config.response_chunk_documents,
             default_timeout_ms: self.query_config.default_item_timeout_ms,
             engine: Arc::clone(&self.document_engine),
+            registry: Arc::clone(&self.function_registry),
+            catalog: Arc::clone(&self.catalog),
             global_permits: Arc::clone(&self.batch_permits),
             failures: Arc::clone(&self.batch_query_failures_total),
             in_flight: Arc::clone(&self.batch_queries_in_flight),
@@ -1054,6 +1210,7 @@ struct PreparedQuery {
     limit: usize,
     include_explain: bool,
     cursor: Option<String>,
+    custom_predicate: Option<api::CustomPredicateInvocation>,
 }
 
 #[allow(deprecated)]
@@ -1072,20 +1229,511 @@ fn prepare_query(request: api::ExecuteQueryRequest) -> Result<PreparedQuery, &'s
         },
         include_explain: request.explain,
         cursor: (!request.cursor.is_empty()).then_some(request.cursor),
+        custom_predicate: request.custom_predicate,
     })
 }
 
 fn execute_prepared_query(
     engine: &DocumentEngine,
+    registry: &FunctionRegistry,
+    catalog: &Catalog,
     query: PreparedQuery,
+    cancellation: Arc<AtomicBool>,
 ) -> Result<QueryResult, EngineError> {
-    engine.query_page(
-        &query.collection,
-        &query.expression,
-        &query.projection,
-        query.limit,
-        query.cursor.as_deref(),
-    )
+    let predicate = query
+        .custom_predicate
+        .map(|invocation| {
+            prepare_pinned_predicate(
+                registry,
+                catalog,
+                &query.collection,
+                invocation,
+                cancellation,
+            )
+        })
+        .transpose()?;
+    if let Some(predicate) = predicate.as_ref() {
+        engine.query_page_with_predicate(
+            &query.collection,
+            &query.expression,
+            &query.projection,
+            query.limit,
+            query.cursor.as_deref(),
+            predicate,
+        )
+    } else {
+        engine.query_page(
+            &query.collection,
+            &query.expression,
+            &query.projection,
+            query.limit,
+            query.cursor.as_deref(),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct CancellationGuard(Arc<AtomicBool>);
+
+impl Drop for CancellationGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedFunctionField {
+    schema_field_id: u16,
+    abi_field_id: u32,
+    value_type: AbiValueType,
+    cardinality: AbiCardinality,
+}
+
+#[derive(Debug)]
+struct OwnedFunctionArgument {
+    id: u32,
+    value_type: AbiValueType,
+    cardinality: AbiCardinality,
+    value: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct PinnedRowPredicate {
+    predicate: Arc<RegisteredPredicate>,
+    fields: Vec<ResolvedFunctionField>,
+    arguments: Vec<OwnedFunctionArgument>,
+    fingerprint: [u8; 32],
+    cancellation: Arc<AtomicBool>,
+}
+
+impl RowPredicate for PinnedRowPredicate {
+    fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    fn maximum_candidates(&self) -> usize {
+        self.predicate.limits().candidate_count
+    }
+
+    fn evaluate(&self, record: RecordView<'_>) -> Result<bool, FunctionError> {
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for declared in &self.fields {
+            let field = record
+                .field(declared.schema_field_id)
+                .map_err(|_| FunctionError::ExecutionFailed)?
+                .ok_or(FunctionError::InvalidInput)?;
+            if abi_value_type(field.value_type) != declared.value_type
+                || abi_cardinality(field.cardinality) != declared.cardinality
+            {
+                return Err(FunctionError::InvalidInput);
+            }
+            fields.push(AbiEntry {
+                id: declared.abi_field_id,
+                value_type: declared.value_type,
+                cardinality: declared.cardinality,
+                value: (!field.is_null).then(|| field.encoded()),
+            });
+        }
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|argument| AbiEntry {
+                id: argument.id,
+                value_type: argument.value_type,
+                cardinality: argument.cardinality,
+                value: argument.value.as_deref(),
+            })
+            .collect::<Vec<_>>();
+        let frame = encode_input_frame(&fields, &arguments, self.predicate.limits().input_bytes)?;
+        self.predicate
+            .execute_cancelable(&frame, Arc::clone(&self.cancellation))
+    }
+}
+
+fn prepare_pinned_predicate(
+    registry: &FunctionRegistry,
+    catalog: &Catalog,
+    collection: &str,
+    invocation: api::CustomPredicateInvocation,
+    cancellation: Arc<AtomicBool>,
+) -> Result<PinnedRowPredicate, EngineError> {
+    let descriptor = registry
+        .get(&invocation.name, &invocation.version)
+        .map_err(registry_query_error)?;
+    let predicate = registry
+        .predicate(&invocation.name, &invocation.version)
+        .map_err(registry_query_error)?;
+    let collection = catalog.get(collection)?;
+    if descriptor.collection != collection.name
+        || descriptor.collection_id != *collection.collection_id.as_bytes()
+    {
+        return Err(EngineError::Function(FunctionError::InvalidInput));
+    }
+    let mut fields = Vec::with_capacity(descriptor.fields.len());
+    for declared in &descriptor.fields {
+        let schema = collection
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.name == declared.name)
+            .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+        if catalog_abi_type(schema.value_type) != declared.value_type
+            || catalog_abi_cardinality(schema.cardinality) != declared.cardinality
+            || declared.decimal_scale.map(|value| value as u16) != schema.scale
+                && declared.value_type == AbiValueType::Decimal
+        {
+            return Err(EngineError::Function(FunctionError::InvalidInput));
+        }
+        fields.push(ResolvedFunctionField {
+            schema_field_id: schema.field_id,
+            abi_field_id: u32::from(schema.field_id),
+            value_type: declared.value_type,
+            cardinality: declared.cardinality,
+        });
+    }
+    fields.sort_unstable_by_key(|field| field.abi_field_id);
+
+    let mut supplied = HashMap::new();
+    for argument in invocation.arguments {
+        if argument.name.is_empty() || supplied.insert(argument.name, argument.value).is_some() {
+            return Err(EngineError::Function(FunctionError::InvalidInput));
+        }
+    }
+    if supplied.len() != descriptor.arguments.len() {
+        return Err(EngineError::Function(FunctionError::InvalidInput));
+    }
+    let mut arguments = Vec::with_capacity(descriptor.arguments.len());
+    for (position, declared) in descriptor.arguments.iter().enumerate() {
+        let value = supplied
+            .remove(&declared.name)
+            .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+        arguments.push(OwnedFunctionArgument {
+            id: u32::try_from(position + 1)
+                .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?,
+            value_type: declared.value_type,
+            cardinality: declared.cardinality,
+            value: encode_function_argument(value, declared)?,
+        });
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"srotara-function-invocation-v1");
+    digest.update(descriptor.digest);
+    digest.update(descriptor.name.as_bytes());
+    digest.update(descriptor.version.as_bytes());
+    for argument in &arguments {
+        digest.update(argument.id.to_le_bytes());
+        digest.update([argument.value_type as u8, argument.cardinality as u8]);
+        if let Some(value) = &argument.value {
+            digest.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
+            digest.update(value);
+        } else {
+            digest.update(u64::MAX.to_le_bytes());
+        }
+    }
+    Ok(PinnedRowPredicate {
+        predicate,
+        fields,
+        arguments,
+        fingerprint: digest.finalize().into(),
+        cancellation,
+    })
+}
+
+fn registry_query_error(error: RegistryError) -> EngineError {
+    EngineError::Function(match error {
+        RegistryError::ResourceLimit | RegistryError::Function(FunctionError::ResourceLimit) => {
+            FunctionError::ResourceLimit
+        }
+        RegistryError::Function(error) => error,
+        RegistryError::NotFound | RegistryError::Invalid | RegistryError::AlreadyExists => {
+            FunctionError::InvalidInput
+        }
+        RegistryError::Storage(_) | RegistryError::Io(_) => FunctionError::ExecutionFailed,
+    })
+}
+
+fn abi_value_type(value: RecordValueType) -> AbiValueType {
+    match value {
+        RecordValueType::String => AbiValueType::String,
+        RecordValueType::Int64 => AbiValueType::Int64,
+        RecordValueType::Float64 => AbiValueType::Float64,
+        RecordValueType::Decimal => AbiValueType::Decimal,
+        RecordValueType::Date => AbiValueType::Date,
+        RecordValueType::Timestamp => AbiValueType::Timestamp,
+        RecordValueType::Boolean => AbiValueType::Boolean,
+        RecordValueType::Bytes => AbiValueType::Bytes,
+    }
+}
+
+fn abi_cardinality(value: RecordCardinality) -> AbiCardinality {
+    match value {
+        RecordCardinality::Scalar => AbiCardinality::Scalar,
+        RecordCardinality::Array => AbiCardinality::Array,
+    }
+}
+
+fn catalog_abi_type(value: catalog::ValueType) -> AbiValueType {
+    match value {
+        catalog::ValueType::String => AbiValueType::String,
+        catalog::ValueType::Int64 => AbiValueType::Int64,
+        catalog::ValueType::Float64 => AbiValueType::Float64,
+        catalog::ValueType::Decimal => AbiValueType::Decimal,
+        catalog::ValueType::Date => AbiValueType::Date,
+        catalog::ValueType::Timestamp => AbiValueType::Timestamp,
+        catalog::ValueType::Boolean => AbiValueType::Boolean,
+        catalog::ValueType::Bytes => AbiValueType::Bytes,
+    }
+}
+
+fn catalog_abi_cardinality(value: catalog::Cardinality) -> AbiCardinality {
+    match value {
+        catalog::Cardinality::Scalar => AbiCardinality::Scalar,
+        catalog::Cardinality::Array => AbiCardinality::Array,
+    }
+}
+
+fn encode_function_argument(
+    value: Option<api::FieldValue>,
+    declared: &FunctionField,
+) -> Result<Option<Vec<u8>>, EngineError> {
+    let kind = value
+        .and_then(|value| value.kind)
+        .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+    if let api::field_value::Kind::NullValue(null) = kind {
+        if !declared.nullable || api::NullValue::try_from(null).ok() != Some(api::NullValue::Null) {
+            return Err(EngineError::Function(FunctionError::InvalidInput));
+        }
+        return Ok(None);
+    }
+    let bytes = match (declared.value_type, declared.cardinality, kind) {
+        (
+            AbiValueType::String,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::StringValue(value),
+        ) => value.into_bytes(),
+        (
+            AbiValueType::Int64,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::Int64Value(value),
+        )
+        | (
+            AbiValueType::Timestamp,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::Int64Value(value),
+        ) => value.to_le_bytes().to_vec(),
+        (
+            AbiValueType::Float64,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::Float64Value(value),
+        ) => canonical_float_bits(value).to_le_bytes().to_vec(),
+        (
+            AbiValueType::Decimal,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::DecimalValue(value),
+        ) => parse_scaled_decimal(
+            &value,
+            declared
+                .decimal_scale
+                .ok_or(EngineError::Function(FunctionError::InvalidInput))?,
+        )?
+        .to_le_bytes()
+        .to_vec(),
+        (AbiValueType::Date, AbiCardinality::Scalar, api::field_value::Kind::DateValue(value)) => {
+            parse_abi_date(&value)?.to_le_bytes().to_vec()
+        }
+        (
+            AbiValueType::Timestamp,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::TimestampValue(value),
+        ) => parse_abi_timestamp(&value)?.to_le_bytes().to_vec(),
+        (
+            AbiValueType::Boolean,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::BooleanValue(value),
+        ) => vec![u8::from(value)],
+        (
+            AbiValueType::Bytes,
+            AbiCardinality::Scalar,
+            api::field_value::Kind::BytesValue(value),
+        ) => value,
+        (
+            AbiValueType::String,
+            AbiCardinality::Array,
+            api::field_value::Kind::StringArray(values),
+        ) => encode_variable_array(values.values.iter().map(String::as_bytes))?,
+        (
+            AbiValueType::Bytes,
+            AbiCardinality::Array,
+            api::field_value::Kind::BytesArray(values),
+        ) => encode_variable_array(values.values.iter().map(Vec::as_slice))?,
+        (
+            AbiValueType::Int64,
+            AbiCardinality::Array,
+            api::field_value::Kind::Int64Array(values),
+        ) => encode_fixed_array(
+            values
+                .values
+                .iter()
+                .map(|value| value.to_le_bytes().to_vec()),
+        )?,
+        (
+            AbiValueType::Float64,
+            AbiCardinality::Array,
+            api::field_value::Kind::Float64Array(values),
+        ) => encode_fixed_array(
+            values
+                .values
+                .iter()
+                .map(|value| canonical_float_bits(*value).to_le_bytes().to_vec()),
+        )?,
+        (
+            AbiValueType::Decimal,
+            AbiCardinality::Array,
+            api::field_value::Kind::DecimalArray(values),
+        ) => {
+            let scale = declared
+                .decimal_scale
+                .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+            encode_fixed_array(
+                values
+                    .values
+                    .iter()
+                    .map(|value| {
+                        parse_scaled_decimal(value, scale).map(|value| value.to_le_bytes().to_vec())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter(),
+            )?
+        }
+        (AbiValueType::Date, AbiCardinality::Array, api::field_value::Kind::DateArray(values)) => {
+            encode_fixed_array(
+                values
+                    .values
+                    .iter()
+                    .map(|value| parse_abi_date(value).map(|value| value.to_le_bytes().to_vec()))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter(),
+            )?
+        }
+        (
+            AbiValueType::Timestamp,
+            AbiCardinality::Array,
+            api::field_value::Kind::TimestampArray(values),
+        ) => encode_fixed_array(
+            values
+                .values
+                .iter()
+                .map(|value| parse_abi_timestamp(value).map(|value| value.to_le_bytes().to_vec()))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter(),
+        )?,
+        (
+            AbiValueType::Boolean,
+            AbiCardinality::Array,
+            api::field_value::Kind::BooleanArray(values),
+        ) => encode_fixed_array(values.values.iter().map(|value| vec![u8::from(*value)]))?,
+        _ => return Err(EngineError::Function(FunctionError::InvalidInput)),
+    };
+    Ok(Some(bytes))
+}
+
+fn encode_fixed_array<I>(values: I) -> Result<Vec<u8>, EngineError>
+where
+    I: ExactSizeIterator<Item = Vec<u8>>,
+{
+    let mut output = u32::try_from(values.len())
+        .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?
+        .to_le_bytes()
+        .to_vec();
+    for value in values {
+        output.extend_from_slice(&value);
+    }
+    Ok(output)
+}
+
+fn encode_variable_array<'a, I>(values: I) -> Result<Vec<u8>, EngineError>
+where
+    I: ExactSizeIterator<Item = &'a [u8]>,
+{
+    let count = values.len();
+    let data_start = 4_usize
+        .checked_add(
+            count
+                .checked_mul(8)
+                .ok_or(EngineError::Function(FunctionError::InvalidInput))?,
+        )
+        .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+    let mut output = vec![0_u8; data_start];
+    output[..4].copy_from_slice(
+        &u32::try_from(count)
+            .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?
+            .to_le_bytes(),
+    );
+    let mut data = Vec::new();
+    for (position, value) in values.enumerate() {
+        let absolute = data_start
+            .checked_add(data.len())
+            .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+        output[4 + position * 8..8 + position * 8].copy_from_slice(
+            &u32::try_from(absolute)
+                .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?
+                .to_le_bytes(),
+        );
+        output[8 + position * 8..12 + position * 8].copy_from_slice(
+            &u32::try_from(value.len())
+                .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(value);
+    }
+    output.extend_from_slice(&data);
+    Ok(output)
+}
+
+fn canonical_float_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn parse_scaled_decimal(value: &str, scale: u32) -> Result<i128, EngineError> {
+    let negative = value.starts_with('-');
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() > scale as usize
+    {
+        return Err(EngineError::Function(FunctionError::InvalidInput));
+    }
+    let mut digits = String::with_capacity(whole.len() + scale as usize);
+    digits.push_str(whole);
+    digits.push_str(fraction);
+    digits.extend(std::iter::repeat_n('0', scale as usize - fraction.len()));
+    let parsed = digits
+        .parse::<i128>()
+        .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?;
+    Ok(if negative { -parsed } else { parsed })
+}
+
+fn parse_abi_date(value: &str) -> Result<i32, EngineError> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| EngineError::Function(FunctionError::InvalidInput))?;
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)
+        .ok_or(EngineError::Function(FunctionError::InvalidInput))?;
+    i32::try_from(date.signed_duration_since(epoch).num_days())
+        .map_err(|_| EngineError::Function(FunctionError::InvalidInput))
+}
+
+fn parse_abi_timestamp(value: &str) -> Result<i64, EngineError> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|value| value.timestamp_micros())
+        .map_err(|_| EngineError::Function(FunctionError::InvalidInput))
 }
 
 fn query_response(
@@ -1114,6 +1762,8 @@ fn api_query_explain(explain: srotara_engine::QueryExplain) -> api::QueryExplain
         mutable_records_scanned: explain.mutable_records_scanned,
         mapped_index_bytes: explain.mapped_index_bytes,
         plan: explain.plan,
+        custom_predicate_candidates: explain.custom_predicate_candidates,
+        custom_predicate_matches: explain.custom_predicate_matches,
     }
 }
 
@@ -1166,6 +1816,8 @@ struct BatchScheduler {
     chunk_documents: usize,
     default_timeout_ms: u64,
     engine: Arc<DocumentEngine>,
+    registry: Arc<FunctionRegistry>,
+    catalog: Arc<Catalog>,
     global_permits: Arc<Semaphore>,
     failures: Arc<AtomicU64>,
     in_flight: Arc<AtomicU64>,
@@ -1181,6 +1833,8 @@ impl BatchScheduler {
                     break;
                 };
                 let engine = Arc::clone(&self.engine);
+                let registry = Arc::clone(&self.registry);
+                let catalog = Arc::clone(&self.catalog);
                 let global_permits = Arc::clone(&self.global_permits);
                 let in_flight = Arc::clone(&self.in_flight);
                 let sender = self.sender.clone();
@@ -1189,9 +1843,16 @@ impl BatchScheduler {
                 let chunk_documents = self.chunk_documents;
                 let default_timeout_ms = self.default_timeout_ms;
                 tasks.spawn(async move {
-                    let result =
-                        run_batch_item(engine, global_permits, in_flight, item, default_timeout_ms)
-                            .await;
+                    let result = run_batch_item(
+                        engine,
+                        registry,
+                        catalog,
+                        global_permits,
+                        in_flight,
+                        item,
+                        default_timeout_ms,
+                    )
+                    .await;
                     let failed = result.result.is_err();
                     let delivered =
                         send_batch_result(&sender, &batch_id, &request_id, chunk_documents, result)
@@ -1242,6 +1903,8 @@ struct BatchItemResult {
 
 async fn run_batch_item(
     engine: Arc<DocumentEngine>,
+    registry: Arc<FunctionRegistry>,
+    catalog: Arc<Catalog>,
     permits: Arc<Semaphore>,
     in_flight: Arc<AtomicU64>,
     item: api::QueryBatchItem,
@@ -1287,10 +1950,12 @@ async fn run_batch_item(
     };
     in_flight.fetch_add(1, Ordering::Relaxed);
     let in_flight_guard = InFlightGuard(in_flight);
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let worker_cancellation = Arc::clone(&cancellation);
     let operation = tokio::task::spawn_blocking(move || {
         let _in_flight = in_flight_guard;
         let _permit = permit;
-        execute_prepared_query(&engine, prepared)
+        execute_prepared_query(&engine, &registry, &catalog, prepared, worker_cancellation)
     });
     let result = match timeout_at(deadline, operation).await {
         Ok(Ok(result)) => result.map_err(|error| engine_error_detail(error, &query_id)),
@@ -1300,12 +1965,15 @@ async fn run_batch_item(
             &query_id,
             true,
         )),
-        Err(_) => Err(api_error_detail(
-            api::ErrorCode::DeadlineExceeded,
-            "query item deadline exceeded",
-            &query_id,
-            true,
-        )),
+        Err(_) => {
+            cancellation.store(true, Ordering::Release);
+            Err(api_error_detail(
+                api::ErrorCode::DeadlineExceeded,
+                "query item deadline exceeded",
+                &query_id,
+                true,
+            ))
+        }
     };
     BatchItemResult {
         query_id,
@@ -1541,6 +2209,167 @@ fn query_value(input: Option<api::FieldValue>) -> Result<QueryValue, &'static st
     })
 }
 
+fn function_descriptor(
+    input: Option<api::FunctionDescriptor>,
+) -> Result<FunctionDescriptor, &'static str> {
+    let input = input.ok_or("function descriptor is required")?;
+    if !input.collection_id.is_empty() {
+        return Err("function collection ID is assigned by the server");
+    }
+    let digest: [u8; 32] = input
+        .sha256_digest
+        .try_into()
+        .map_err(|_| "function SHA-256 digest must contain 32 bytes")?;
+    let policy = input
+        .resource_policy
+        .ok_or("function resource policy is required")?;
+    Ok(FunctionDescriptor {
+        collection: input.collection,
+        collection_id: [0; 16],
+        name: input.name,
+        version: input.semantic_version,
+        abi_version: u16::try_from(input.abi_version)
+            .map_err(|_| "function ABI version is invalid")?,
+        digest,
+        signature: input.signature,
+        signer: input.signer,
+        fields: input
+            .fields
+            .into_iter()
+            .map(function_field)
+            .collect::<Result<_, _>>()?,
+        arguments: input
+            .arguments
+            .into_iter()
+            .map(function_field)
+            .collect::<Result<_, _>>()?,
+        limits: ExecutionLimits {
+            fuel: policy.fuel,
+            wall_time: Duration::from_micros(policy.wall_time_micros),
+            memory_bytes: usize::try_from(policy.memory_bytes)
+                .map_err(|_| "function memory limit is invalid")?,
+            input_bytes: usize::try_from(policy.input_bytes)
+                .map_err(|_| "function input limit is invalid")?,
+            output_bytes: usize::try_from(policy.output_bytes)
+                .map_err(|_| "function output limit is invalid")?,
+            wasm_stack_bytes: usize::try_from(policy.wasm_stack_bytes)
+                .map_err(|_| "function stack limit is invalid")?,
+            candidate_count: usize::try_from(policy.candidate_count)
+                .map_err(|_| "function candidate limit is invalid")?,
+        },
+        registration_sequence: 0,
+    })
+}
+
+fn function_field(input: api::FunctionField) -> Result<FunctionField, &'static str> {
+    let value_type = match api::ValueType::try_from(input.value_type).ok() {
+        Some(api::ValueType::String) => AbiValueType::String,
+        Some(api::ValueType::Int64) => AbiValueType::Int64,
+        Some(api::ValueType::Float64) => AbiValueType::Float64,
+        Some(api::ValueType::Decimal) => AbiValueType::Decimal,
+        Some(api::ValueType::Date) => AbiValueType::Date,
+        Some(api::ValueType::Timestamp) => AbiValueType::Timestamp,
+        Some(api::ValueType::Boolean) => AbiValueType::Boolean,
+        Some(api::ValueType::Bytes) => AbiValueType::Bytes,
+        _ => return Err("function field type is invalid"),
+    };
+    let cardinality = match api::Cardinality::try_from(input.cardinality).ok() {
+        Some(api::Cardinality::Scalar) => AbiCardinality::Scalar,
+        Some(api::Cardinality::Array) => AbiCardinality::Array,
+        _ => return Err("function field cardinality is invalid"),
+    };
+    Ok(FunctionField {
+        name: input.name,
+        value_type,
+        cardinality,
+        nullable: input.nullable,
+        decimal_scale: input.decimal_scale,
+    })
+}
+
+fn validate_function_schema(
+    catalog: &Catalog,
+    descriptor: &FunctionDescriptor,
+) -> Result<[u8; 16], &'static str> {
+    let collection = catalog
+        .get(&descriptor.collection)
+        .map_err(|_| "function collection is not registered")?;
+    for declared in &descriptor.fields {
+        let schema = collection
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.name == declared.name)
+            .ok_or("function declares an unknown collection field")?;
+        if catalog_abi_type(schema.value_type) != declared.value_type
+            || catalog_abi_cardinality(schema.cardinality) != declared.cardinality
+            || declared.value_type == AbiValueType::Decimal
+                && declared.decimal_scale.map(|value| value as u16) != schema.scale
+        {
+            return Err("function field does not match the collection schema");
+        }
+    }
+    Ok(*collection.collection_id.as_bytes())
+}
+
+fn api_function_descriptor(input: FunctionDescriptor) -> api::FunctionDescriptor {
+    api::FunctionDescriptor {
+        collection: input.collection,
+        collection_id: input.collection_id.to_vec(),
+        name: input.name,
+        semantic_version: input.version,
+        abi_version: u32::from(input.abi_version),
+        sha256_digest: input.digest.to_vec(),
+        signature: input.signature,
+        signer: input.signer,
+        fields: input.fields.into_iter().map(api_function_field).collect(),
+        arguments: input
+            .arguments
+            .into_iter()
+            .map(api_function_field)
+            .collect(),
+        resource_policy: Some(api::FunctionResourcePolicy {
+            fuel: input.limits.fuel,
+            wall_time_micros: input
+                .limits
+                .wall_time
+                .as_micros()
+                .try_into()
+                .unwrap_or(u64::MAX),
+            memory_bytes: input.limits.memory_bytes.try_into().unwrap_or(u64::MAX),
+            input_bytes: input.limits.input_bytes.try_into().unwrap_or(u64::MAX),
+            output_bytes: input.limits.output_bytes.try_into().unwrap_or(u64::MAX),
+            wasm_stack_bytes: input.limits.wasm_stack_bytes.try_into().unwrap_or(u64::MAX),
+            candidate_count: input.limits.candidate_count.try_into().unwrap_or(u64::MAX),
+        }),
+        registration_sequence: input.registration_sequence,
+    }
+}
+
+fn api_function_field(input: FunctionField) -> api::FunctionField {
+    api::FunctionField {
+        name: input.name,
+        value_type: match input.value_type {
+            AbiValueType::String => api::ValueType::String,
+            AbiValueType::Int64 => api::ValueType::Int64,
+            AbiValueType::Float64 => api::ValueType::Float64,
+            AbiValueType::Decimal => api::ValueType::Decimal,
+            AbiValueType::Date => api::ValueType::Date,
+            AbiValueType::Timestamp => api::ValueType::Timestamp,
+            AbiValueType::Boolean => api::ValueType::Boolean,
+            AbiValueType::Bytes => api::ValueType::Bytes,
+        }
+        .into(),
+        cardinality: match input.cardinality {
+            AbiCardinality::Scalar => api::Cardinality::Scalar,
+            AbiCardinality::Array => api::Cardinality::Array,
+        }
+        .into(),
+        nullable: input.nullable,
+        decimal_scale: input.decimal_scale,
+    }
+}
+
 fn collection_definition(
     input: Option<api::CollectionDefinition>,
 ) -> Result<catalog::CollectionDefinition, &'static str> {
@@ -1721,6 +2550,56 @@ fn engine_status(error: EngineError, request_id: &str) -> Status {
     )
 }
 
+fn function_status(error: RegistryError, request_id: &str) -> Status {
+    let (grpc, reason, retryable) = match error {
+        RegistryError::Invalid | RegistryError::Function(FunctionError::InvalidInput) => (
+            Code::InvalidArgument,
+            "function registration is invalid",
+            false,
+        ),
+        RegistryError::AlreadyExists => (
+            Code::AlreadyExists,
+            "function version already exists",
+            false,
+        ),
+        RegistryError::NotFound => (Code::NotFound, "function version not found", false),
+        RegistryError::ResourceLimit | RegistryError::Function(FunctionError::ResourceLimit) => (
+            Code::ResourceExhausted,
+            "function resource limit exceeded",
+            true,
+        ),
+        RegistryError::Function(
+            FunctionError::DigestMismatch
+            | FunctionError::InvalidModule
+            | FunctionError::ImportDenied,
+        ) => (
+            Code::InvalidArgument,
+            "function module validation failed",
+            false,
+        ),
+        RegistryError::Function(FunctionError::Cancelled) => {
+            (Code::Cancelled, "function execution cancelled", false)
+        }
+        RegistryError::Function(FunctionError::ExecutionFailed) => {
+            (Code::Internal, "function execution failed", false)
+        }
+        RegistryError::Storage(_) | RegistryError::Io(_) => {
+            (Code::Internal, "function registry operation failed", true)
+        }
+    };
+    typed_status(
+        grpc,
+        if grpc == Code::ResourceExhausted {
+            api::ErrorCode::ResourceExhausted
+        } else {
+            api::ErrorCode::InvalidArgument
+        },
+        reason,
+        request_id.to_owned(),
+        retryable,
+    )
+}
+
 fn engine_error_detail(error: EngineError, request_id: &str) -> api::ErrorDetail {
     let (_, code, reason, retryable) = engine_error_classification(&error);
     api_error_detail(code, reason, request_id, retryable)
@@ -1770,6 +2649,32 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
             "document mutable storage is at capacity",
             true,
         ),
+        EngineError::Function(error) => match error {
+            FunctionError::ResourceLimit => (
+                Code::ResourceExhausted,
+                api::ErrorCode::ResourceExhausted,
+                "function resource limit exceeded",
+                true,
+            ),
+            FunctionError::Cancelled => (
+                Code::Cancelled,
+                api::ErrorCode::DeadlineExceeded,
+                "function execution cancelled",
+                false,
+            ),
+            FunctionError::InvalidInput => (
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "function input is invalid",
+                false,
+            ),
+            _ => (
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "function execution failed",
+                false,
+            ),
+        },
         EngineError::FlushFailed => (
             Code::Unavailable,
             api::ErrorCode::FlushFailed,
@@ -2092,4 +2997,94 @@ fn valid_correlation_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+#[cfg(test)]
+mod function_argument_tests {
+    use super::*;
+
+    fn field(
+        value_type: AbiValueType,
+        cardinality: AbiCardinality,
+        nullable: bool,
+    ) -> FunctionField {
+        FunctionField {
+            name: "argument".to_owned(),
+            value_type,
+            cardinality,
+            nullable,
+            decimal_scale: (value_type == AbiValueType::Decimal).then_some(2),
+        }
+    }
+
+    #[test]
+    fn encodes_scalar_array_and_whole_value_null_arguments() {
+        let scalar = encode_function_argument(
+            Some(api::FieldValue {
+                kind: Some(api::field_value::Kind::Int64Value(-42)),
+            }),
+            &field(AbiValueType::Int64, AbiCardinality::Scalar, false),
+        )
+        .expect("scalar")
+        .expect("non-null");
+        assert_eq!(scalar, (-42_i64).to_le_bytes());
+
+        let array = encode_function_argument(
+            Some(api::FieldValue {
+                kind: Some(api::field_value::Kind::StringArray(api::StringArray {
+                    values: vec!["same".to_owned(), "same".to_owned(), String::new()],
+                })),
+            }),
+            &field(AbiValueType::String, AbiCardinality::Array, false),
+        )
+        .expect("array")
+        .expect("non-null");
+        let frame = encode_input_frame(
+            &[],
+            &[AbiEntry {
+                id: 1,
+                value_type: AbiValueType::String,
+                cardinality: AbiCardinality::Array,
+                value: Some(&array),
+            }],
+            1_024,
+        )
+        .expect("array is canonical");
+        assert!(srotara_functions::validate_frame(&frame, 1_024).is_ok());
+
+        let null = encode_function_argument(
+            Some(api::FieldValue {
+                kind: Some(api::field_value::Kind::NullValue(
+                    api::NullValue::Null.into(),
+                )),
+            }),
+            &field(AbiValueType::Bytes, AbiCardinality::Array, true),
+        )
+        .expect("nullable");
+        assert!(null.is_none());
+    }
+
+    #[test]
+    fn rejects_argument_type_mismatch_and_non_nullable_null() {
+        assert!(
+            encode_function_argument(
+                Some(api::FieldValue {
+                    kind: Some(api::field_value::Kind::StringValue("42".to_owned())),
+                }),
+                &field(AbiValueType::Int64, AbiCardinality::Scalar, false),
+            )
+            .is_err()
+        );
+        assert!(
+            encode_function_argument(
+                Some(api::FieldValue {
+                    kind: Some(api::field_value::Kind::NullValue(
+                        api::NullValue::Null.into()
+                    )),
+                }),
+                &field(AbiValueType::Bytes, AbiCardinality::Scalar, false),
+            )
+            .is_err()
+        );
+    }
 }
