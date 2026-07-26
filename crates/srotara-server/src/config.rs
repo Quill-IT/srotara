@@ -65,6 +65,27 @@ pub struct StorageConfig {
     /// Background flush interval.
     #[serde(default = "default_flush_interval_ms")]
     pub flush_interval_ms: u64,
+    /// Immutable generation count that triggers policy compaction.
+    #[serde(default = "default_compaction_generation_trigger")]
+    pub compaction_generation_trigger: usize,
+    /// Maximum active immutable bytes admitted by one compaction.
+    #[serde(default = "default_compaction_max_input_bytes")]
+    pub compaction_max_input_bytes: u64,
+    /// Combined heap admission for immutable secondary builders.
+    #[serde(default = "default_compaction_memory_budget_bytes")]
+    pub compaction_memory_budget_bytes: usize,
+    /// Approximate sequential maintenance bandwidth; zero is unlimited.
+    #[serde(default)]
+    pub compaction_io_bytes_per_second: u64,
+    /// Documents processed between cooperative scheduler yields.
+    #[serde(default = "default_compaction_cpu_yield_documents")]
+    pub compaction_cpu_yield_documents: usize,
+    /// Free bytes kept ahead of writes and maintenance.
+    #[serde(default = "default_minimum_free_disk_bytes")]
+    pub minimum_free_disk_bytes: u64,
+    /// Additional reserve protected from ordinary writes.
+    #[serde(default = "default_emergency_reserve_bytes")]
+    pub emergency_reserve_bytes: u64,
 }
 
 impl Default for StorageConfig {
@@ -73,6 +94,13 @@ impl Default for StorageConfig {
             recovery_log_bytes: default_mutable_bytes(),
             primary_delta_bytes: default_mutable_bytes(),
             flush_interval_ms: default_flush_interval_ms(),
+            compaction_generation_trigger: default_compaction_generation_trigger(),
+            compaction_max_input_bytes: default_compaction_max_input_bytes(),
+            compaction_memory_budget_bytes: default_compaction_memory_budget_bytes(),
+            compaction_io_bytes_per_second: 0,
+            compaction_cpu_yield_documents: default_compaction_cpu_yield_documents(),
+            minimum_free_disk_bytes: default_minimum_free_disk_bytes(),
+            emergency_reserve_bytes: default_emergency_reserve_bytes(),
         }
     }
 }
@@ -290,6 +318,56 @@ impl ServerConfig {
             60_000,
         )?;
         validate_range(
+            "storage.compaction_generation_trigger",
+            self.storage.compaction_generation_trigger as u64,
+            2,
+            64,
+        )?;
+        validate_range(
+            "storage.compaction_max_input_bytes",
+            self.storage.compaction_max_input_bytes,
+            64 * 1024,
+            16 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.compaction_memory_budget_bytes",
+            self.storage.compaction_memory_budget_bytes as u64,
+            64 * 1024,
+            4 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.compaction_io_bytes_per_second",
+            self.storage.compaction_io_bytes_per_second,
+            0,
+            16 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.compaction_cpu_yield_documents",
+            self.storage.compaction_cpu_yield_documents as u64,
+            1,
+            10_000_000,
+        )?;
+        validate_range(
+            "storage.minimum_free_disk_bytes",
+            self.storage.minimum_free_disk_bytes,
+            0,
+            1024 * 1024 * 1024 * 1024,
+        )?;
+        validate_range(
+            "storage.emergency_reserve_bytes",
+            self.storage.emergency_reserve_bytes,
+            0,
+            1024 * 1024 * 1024 * 1024,
+        )?;
+        if self.storage.emergency_reserve_bytes > self.storage.minimum_free_disk_bytes {
+            return Err(ConfigError::OutOfRange {
+                field: "storage.emergency_reserve_bytes",
+                minimum: 0,
+                maximum: self.storage.minimum_free_disk_bytes,
+                actual: self.storage.emergency_reserve_bytes,
+            });
+        }
+        validate_range(
             "query.max_batch_queries",
             self.query.max_batch_queries as u64,
             1,
@@ -387,6 +465,30 @@ const fn default_mutable_bytes() -> usize {
 
 const fn default_flush_interval_ms() -> u64 {
     50
+}
+
+const fn default_compaction_generation_trigger() -> usize {
+    8
+}
+
+const fn default_compaction_max_input_bytes() -> u64 {
+    16 * 1024 * 1024 * 1024
+}
+
+const fn default_compaction_memory_budget_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+const fn default_compaction_cpu_yield_documents() -> usize {
+    4_096
+}
+
+const fn default_minimum_free_disk_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+
+const fn default_emergency_reserve_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 
 const fn default_max_batch_queries() -> usize {

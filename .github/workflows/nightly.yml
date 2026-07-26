@@ -1,4 +1,4 @@
-name: Phase 1 nightly catalog and lifecycle soak
+name: Phase 6 nightly maintenance and lifecycle soak
 
 on:
   schedule:
@@ -17,23 +17,38 @@ on:
         description: Empty collection count for catalog restart/load
         required: false
         default: "10000"
+      maintenance_records:
+        description: Records in the maintenance data set
+        required: false
+        default: "1000000"
+      maintenance_mutations:
+        description: Randomized reference-model mutation count
+        required: false
+        default: "10000000"
+      maintenance_soak_seconds:
+        description: Mixed-query/write/compaction soak duration
+        required: false
+        default: "86400"
 
 permissions:
   contents: read
 
 concurrency:
-  group: phase1-nightly
+  group: phase6-nightly
   cancel-in-progress: false
 
 jobs:
   lifecycle:
-    name: Linux x64 100-cycle soak and five-minute load
+    name: Linux x64 lifecycle, oracle, and 24-hour maintenance soak
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 1500
     env:
       CYCLES: ${{ inputs.cycles || '100' }}
       DURATION_SECONDS: ${{ inputs.duration_seconds || '300' }}
       COLLECTIONS: ${{ inputs.collections || '10000' }}
+      MAINTENANCE_RECORDS: ${{ inputs.maintenance_records || '1000000' }}
+      MAINTENANCE_MUTATIONS: ${{ inputs.maintenance_mutations || '10000000' }}
+      MAINTENANCE_SOAK_SECONDS: ${{ inputs.maintenance_soak_seconds || '86400' }}
     steps:
       - name: Check out tested commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -88,6 +103,16 @@ jobs:
 
       - name: Frozen primary-index layout benchmark
         run: target/release/primary-layout-bench --output artifacts/phase1-primary-layout.json
+
+      - name: Phase 6 ten-million-mutation and 24-hour mixed maintenance soak
+        run: |
+          python clients/python/maintenance_load.py \
+            --server target/release/srotara-server \
+            --records "$MAINTENANCE_RECORDS" \
+            --mutation-operations "$MAINTENANCE_MUTATIONS" \
+            --query-workers 8 \
+            --soak-seconds "$MAINTENANCE_SOAK_SECONDS" \
+            --output artifacts/phase6-maintenance-soak.json
 
       - name: Upload nightly performance evidence
         if: always()

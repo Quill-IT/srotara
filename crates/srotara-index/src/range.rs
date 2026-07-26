@@ -66,16 +66,41 @@ pub enum RangeError {
 }
 
 /// Bounded sorted immutable range builder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RangeBuilder {
     entries: BTreeSet<RangeEntry>,
+    accounted_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl Default for RangeBuilder {
+    fn default() -> Self {
+        Self::new(128 * 1024 * 1024)
+    }
 }
 
 impl RangeBuilder {
+    /// Creates a builder with an explicit memory admission limit.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            entries: BTreeSet::new(),
+            accounted_bytes: 0,
+            budget_bytes,
+        }
+    }
+
     /// Adds a value/document pair, deduplicating repeated array elements.
     pub fn add(&mut self, entry: RangeEntry) -> Result<(), RangeError> {
         validate_entry(&entry)?;
-        self.entries.insert(entry);
+        if self.entries.insert(entry) {
+            self.accounted_bytes = self
+                .accounted_bytes
+                .checked_add(ENTRY_LEN.saturating_add(32))
+                .ok_or(RangeError::Capacity)?;
+            if self.accounted_bytes > self.budget_bytes {
+                return Err(RangeError::Capacity);
+            }
+        }
         Ok(())
     }
 

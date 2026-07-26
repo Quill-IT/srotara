@@ -133,11 +133,15 @@ impl ImmutableFileBuilder {
             .ok_or(StorageError::InvalidRange)?
             .write(COMMON_HEADER_LEN + 12, &payload_crc.to_le_bytes())?;
         let mapping = self.mapping.as_ref().ok_or(StorageError::InvalidRange)?;
+        fault_injection(self.kind, "before_flush");
         mapping.flush()?;
+        fault_injection(self.kind, "after_flush");
         let length = u64::try_from(mapping.len()).map_err(|_| StorageError::InvalidRange)?;
         let digest = sha256_bytes(mapping.read(0, mapping.len())?);
         drop(self.mapping.take());
+        fault_injection(self.kind, "before_rename");
         fs::rename(&self.temporary, &self.target)?;
+        fault_injection(self.kind, "after_rename");
         sync_parent(self.target.parent().ok_or(StorageError::InvalidRange)?)?;
         let mapping = MappedFile::open(&self.target, self.kind, None)?;
         mapping.first_block(block_kind)?;
@@ -146,6 +150,13 @@ impl ImmutableFileBuilder {
             sha256: digest,
             length,
         })
+    }
+}
+
+fn fault_injection(kind: FileKind, boundary: &str) {
+    let expected = format!("immutable_{}_{}", kind.label().replace('-', "_"), boundary);
+    if std::env::var("SROTARA_FAULT_INJECT").as_deref() == Ok(expected.as_str()) {
+        std::process::abort();
     }
 }
 

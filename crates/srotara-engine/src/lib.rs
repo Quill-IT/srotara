@@ -1,10 +1,14 @@
 //! Single-server document engine over mmap-native records, recovery logs, and primary deltas.
 
+mod manifest;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration as StdDuration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
@@ -28,10 +32,14 @@ use srotara_query::{
 use srotara_storage::{
     MutationFrame, MutationOperation, RecordCardinality, RecordError, RecordField, RecordMetadata,
     RecordSegment, RecordSegmentBuilder, RecordSegmentError, RecordValue, RecordValueType,
-    RecordView, RecoveryError, RecoveryLog, encode_record, parse_record,
+    RecordView, RecoveryError, RecoveryLog, StorageError, encode_record, parse_record,
 };
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::manifest::{
+    ManifestGeneration, StorageManifest, core_bundle_digest, secondary_bundle_digest,
+};
 
 /// Initial maximum canonical key bytes.
 pub const MAX_PRIMARY_KEY_BYTES: usize = 4 * 1024;
@@ -55,6 +63,20 @@ pub struct EngineConfig {
     pub recovery_log_bytes: usize,
     /// Preallocated mutable-primary generation bytes.
     pub primary_delta_bytes: usize,
+    /// Immutable generation count that requests policy compaction.
+    pub compaction_generation_trigger: usize,
+    /// Maximum active immutable bytes admitted by one compaction.
+    pub compaction_max_input_bytes: u64,
+    /// Combined heap admission budget for secondary-index compaction builders.
+    pub compaction_memory_budget_bytes: usize,
+    /// Approximate sequential compaction bandwidth; zero disables throttling.
+    pub compaction_io_bytes_per_second: u64,
+    /// Documents processed between cooperative scheduler yields.
+    pub compaction_cpu_yield_documents: usize,
+    /// Free bytes kept ahead of ordinary writes and maintenance.
+    pub minimum_free_disk_bytes: u64,
+    /// Additional emergency reserve never consumed by normal writes.
+    pub emergency_reserve_bytes: u64,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +84,13 @@ impl Default for EngineConfig {
         Self {
             recovery_log_bytes: 256 * 1024 * 1024,
             primary_delta_bytes: 256 * 1024 * 1024,
+            compaction_generation_trigger: 8,
+            compaction_max_input_bytes: 16 * 1024 * 1024 * 1024,
+            compaction_memory_budget_bytes: 256 * 1024 * 1024,
+            compaction_io_bytes_per_second: 0,
+            compaction_cpu_yield_documents: 4_096,
+            minimum_free_disk_bytes: 1024 * 1024 * 1024,
+            emergency_reserve_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -167,6 +196,37 @@ pub struct CollectionStorageStatus {
     pub degraded_reason: Option<String>,
     /// Expired records physically tombstoned by bounded cleanup.
     pub expired_documents_cleaned: u64,
+    /// Immutable generation bundles selected by the active storage manifest.
+    pub sealed_generations: u64,
+    /// Successful full-generation compactions.
+    pub compactions_completed: u64,
+    /// Logical bytes removed from the active generation set.
+    pub compaction_bytes_reclaimed: u64,
+    /// Obsolete immutable files awaiting a later deletion retry.
+    pub pending_reclamation_files: u64,
+    /// Whether immutable secondary indexes are isolated pending rebuild.
+    pub secondary_quarantined: bool,
+    /// Whether writes are refused to preserve configured disk headroom.
+    pub disk_pressure_read_only: bool,
+}
+
+/// Result of one administrative or policy-triggered compaction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompactionReport {
+    /// Number of immutable input generation bundles.
+    pub input_generations: u64,
+    /// Number of immutable output generation bundles.
+    pub output_generations: u64,
+    /// Current live documents copied to the output.
+    pub live_documents: u64,
+    /// Mapped bytes in the input generation set.
+    pub input_bytes: u64,
+    /// Mapped bytes in the replacement generation set.
+    pub output_bytes: u64,
+    /// Logical bytes no longer referenced by the active manifest.
+    pub bytes_reclaimed: u64,
+    /// Newly published storage-manifest generation.
+    pub manifest_generation: u64,
 }
 
 /// Document engine error.
@@ -193,6 +253,9 @@ pub enum EngineError {
     /// Collection background flush failed.
     #[error("collection flush failed")]
     FlushFailed,
+    /// Configured free-disk headroom or emergency reserve would be violated.
+    #[error("collection disk headroom exhausted")]
+    DiskFull,
     /// Stable primary structure is corrupt.
     #[error(transparent)]
     Primary(#[from] PrimaryError),
@@ -223,6 +286,9 @@ pub enum EngineError {
     /// Filesystem operation failed.
     #[error("document storage I/O failed")]
     Io(#[from] std::io::Error),
+    /// Generic V1 storage file failed validation or publication.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     /// Runtime synchronization failed closed.
     #[error("document engine synchronization failed")]
     Poisoned,
@@ -235,6 +301,7 @@ pub struct DocumentEngine {
     catalog: Arc<Catalog>,
     config: EngineConfig,
     collections: RwLock<HashMap<Uuid, Arc<CollectionStore>>>,
+    maintenance_guard: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -242,6 +309,7 @@ struct CollectionStore {
     descriptor: CollectionDescriptor,
     directory: PathBuf,
     config: EngineConfig,
+    mutation_guard: Mutex<()>,
     state: RwLock<CollectionState>,
     next_document_id: AtomicU64,
     visible_sequence: AtomicU64,
@@ -250,11 +318,18 @@ struct CollectionStore {
     monotonic_wall_micros: AtomicI64,
     last_expiration_cleanup_micros: AtomicI64,
     expired_documents_cleaned: AtomicU64,
+    compactions_completed: AtomicU64,
+    compaction_bytes_reclaimed: AtomicU64,
+    pending_reclamation_files: AtomicU64,
+    secondary_quarantined: AtomicBool,
+    disk_pressure: AtomicBool,
+    last_disk_check_micros: AtomicI64,
     degraded_reason: Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
 struct CollectionState {
+    manifest_generation: u64,
     log: RecoveryLog,
     primary: MutablePrimaryDelta,
     current_documents: MutableDocumentDelta,
@@ -265,6 +340,9 @@ struct CollectionState {
 
 #[derive(Debug)]
 struct SealedGeneration {
+    generation: u64,
+    core_digest: [u8; 32],
+    secondary_digest: [u8; 32],
     primary: PrimaryIndex,
     documents: DocumentTable,
     records: RecordSegment,
@@ -310,7 +388,14 @@ impl DocumentEngine {
         catalog: Arc<Catalog>,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
-        if config.recovery_log_bytes < 64 * 1024 || config.primary_delta_bytes < 64 * 1024 {
+        if config.recovery_log_bytes < 64 * 1024
+            || config.primary_delta_bytes < 64 * 1024
+            || config.compaction_generation_trigger < 2
+            || config.compaction_max_input_bytes < 64 * 1024
+            || config.compaction_memory_budget_bytes < 64 * 1024
+            || config.compaction_cpu_yield_documents == 0
+            || config.emergency_reserve_bytes > config.minimum_free_disk_bytes
+        {
             return Err(EngineError::ResourceExhausted);
         }
         let engine = Self {
@@ -318,6 +403,7 @@ impl DocumentEngine {
             catalog: Arc::clone(&catalog),
             config,
             collections: RwLock::new(HashMap::new()),
+            maintenance_guard: Mutex::new(()),
         };
         let mut token = None;
         loop {
@@ -327,10 +413,7 @@ impl DocumentEngine {
                     .join("collections")
                     .join(descriptor.collection_id.simple().to_string())
                     .join("documents");
-                if document_directory
-                    .join("recovery-g00000000000000000001.srt")
-                    .exists()
-                {
+                if has_document_storage(&document_directory)? {
                     match CollectionStore::open(root, descriptor.clone(), config) {
                         Ok(store) => {
                             engine
@@ -439,6 +522,50 @@ impl DocumentEngine {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Flushes all collections and compacts those above the configured immutable-generation bound.
+    pub fn maintain_all(&self) -> Result<(), EngineError> {
+        let _maintenance = self
+            .maintenance_guard
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
+        self.flush_all()?;
+        let stores = self
+            .collections
+            .read()
+            .map_err(|_| EngineError::Poisoned)?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for store in stores {
+            store.retry_reclamation()?;
+            let due = store
+                .state
+                .read()
+                .map_err(|_| EngineError::Poisoned)?
+                .sealed
+                .len()
+                >= store.config.compaction_generation_trigger;
+            if due {
+                store.compact()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes one collection's active mapped deltas.
+    pub fn flush_collection(&self, collection: &str) -> Result<(), EngineError> {
+        self.collection(collection)?.flush()
+    }
+
+    /// Seals the active delta and rewrites current live records and indexes into one generation.
+    pub fn compact_collection(&self, collection: &str) -> Result<CompactionReport, EngineError> {
+        let _maintenance = self
+            .maintenance_guard
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
+        self.collection(collection)?.compact()
+    }
+
     /// Status for an opened or lazily recovered collection.
     pub fn status(&self, collection: &str) -> Result<CollectionStorageStatus, EngineError> {
         self.collection(collection)?.status()
@@ -509,6 +636,31 @@ impl DocumentEngine {
 }
 
 impl CollectionStore {
+    fn retry_reclamation(&self) -> Result<(), EngineError> {
+        let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let active = state
+            .sealed
+            .iter()
+            .map(|sealed| sealed.generation)
+            .collect::<Vec<_>>();
+        let active_recovery_generation = state.log.generation();
+        let active_manifest_generation = state.manifest_generation;
+        drop(state);
+        let pending = reclaim_unreferenced_immutable(&self.directory, &active)?
+            .saturating_add(reclaim_obsolete_auxiliary_files(
+                &self.directory,
+                active_recovery_generation,
+                true,
+            )?)
+            .saturating_add(reclaim_old_storage_manifests(
+                &self.directory,
+                active_manifest_generation,
+            )?);
+        self.pending_reclamation_files
+            .store(pending, Ordering::Release);
+        Ok(())
+    }
+
     fn open(
         root: &Path,
         descriptor: CollectionDescriptor,
@@ -520,69 +672,177 @@ impl CollectionStore {
             .join("documents");
         fs::create_dir_all(&directory)?;
         let collection_id = *descriptor.collection_id.as_bytes();
-        let generations = recovery_generations(&directory)?;
-        let generation = generations.last().copied().unwrap_or(1);
-        // A sealed output is committed only when the following recovery generation exists.
-        // Therefore files bearing the current recovery generation are safely rebuildable orphans.
-        for kind in [
-            "records",
-            "primary",
-            "documents",
-            "dictionary",
-            "postings",
-            "range",
-        ] {
-            let orphan = immutable_path(&directory, kind, generation);
-            if orphan.exists() {
-                fs::remove_file(orphan)?;
-            }
-        }
-        let mut sealed = Vec::new();
         let has_equality_indexes = descriptor
             .schema
             .fields
             .iter()
             .any(|field| !field.key && field.index.is_some());
         let has_range_indexes = descriptor.schema.fields.iter().any(is_range_indexed);
-        for sealed_generation in 1..generation {
+        let manifest =
+            StorageManifest::open_latest(&directory, collection_id, descriptor.schema.version)?;
+        let generations = recovery_generations(&directory)?;
+        if manifest.is_none()
+            && generations
+                .iter()
+                .copied()
+                .enumerate()
+                .any(|(index, generation)| {
+                    generation != u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1)
+                })
+        {
+            return Err(EngineError::Recovery(RecoveryError::Corrupt(
+                "non-contiguous legacy recovery generations",
+            )));
+        }
+        let generation = manifest
+            .as_ref()
+            .map(|value| value.active_recovery_generation)
+            .or_else(|| generations.last().copied())
+            .unwrap_or(1);
+        let manifest_generation = manifest.as_ref().map_or(0, |value| value.generation);
+        let sealed_generations = manifest.as_ref().map_or_else(
+            || (1..generation).collect::<Vec<_>>(),
+            |value| value.sealed.iter().map(|entry| entry.generation).collect(),
+        );
+        let pending_reclamation = if manifest.is_none() {
+            // Legacy V1 sealing commits an output only when the following recovery generation
+            // exists. Files bearing the current recovery generation are rebuildable orphans.
+            let mut pending = 0_u64;
+            for kind in [
+                "records",
+                "primary",
+                "documents",
+                "dictionary",
+                "postings",
+                "range",
+            ] {
+                let orphan = immutable_path(&directory, kind, generation);
+                if orphan.exists() && fs::remove_file(orphan).is_err() {
+                    pending = pending.saturating_add(1);
+                }
+            }
+            pending
+        } else {
+            reclaim_unreferenced_immutable(&directory, &sealed_generations)?
+        };
+        let pending_reclamation = pending_reclamation.saturating_add(
+            reclaim_obsolete_auxiliary_files(&directory, generation, false)?,
+        );
+        let pending_reclamation = if manifest_generation == 0 {
+            pending_reclamation
+        } else {
+            pending_reclamation.saturating_add(reclaim_old_storage_manifests(
+                &directory,
+                manifest_generation,
+            )?)
+        };
+        let mut sealed = Vec::new();
+        let mut secondary_quarantined = false;
+        for sealed_generation in sealed_generations {
             let record_path = immutable_path(&directory, "records", sealed_generation);
             let primary_path = immutable_path(&directory, "primary", sealed_generation);
             let document_path = immutable_path(&directory, "documents", sealed_generation);
             let dictionary_path = immutable_path(&directory, "dictionary", sealed_generation);
             let posting_path = immutable_path(&directory, "postings", sealed_generation);
             let range_path = immutable_path(&directory, "range", sealed_generation);
-            let present = [
+            let core_present = [
                 record_path.exists(),
                 primary_path.exists(),
                 document_path.exists(),
+            ];
+            let secondary_present = [
                 !has_equality_indexes || dictionary_path.exists(),
                 !has_equality_indexes || posting_path.exists(),
                 !has_range_indexes || range_path.exists(),
             ];
-            if present.iter().any(|value| *value) && !present.iter().all(|value| *value) {
+            if core_present.iter().any(|value| *value) && !core_present.iter().all(|value| *value) {
                 return Err(EngineError::Primary(PrimaryError::Corrupt(
                     "incomplete sealed generation",
                 )));
             }
-            if present.iter().all(|value| *value) {
+            if core_present.iter().all(|value| *value) {
+                let actual_core_digest =
+                    core_bundle_digest(&directory, collection_id, sealed_generation)?;
+                let expected = manifest.as_ref().and_then(|value| {
+                    value
+                        .sealed
+                        .iter()
+                        .find(|entry| entry.generation == sealed_generation)
+                });
+                if let Some(expected) = expected {
+                    if expected.has_equality != has_equality_indexes
+                        || expected.has_range != has_range_indexes
+                        || actual_core_digest != expected.core_digest
+                    {
+                        return Err(EngineError::Primary(PrimaryError::Corrupt(
+                            "storage manifest core generation digest mismatch",
+                        )));
+                    }
+                }
+                let actual_secondary_digest = secondary_present
+                    .iter()
+                    .all(|value| *value)
+                    .then(|| {
+                        secondary_bundle_digest(
+                            &directory,
+                            collection_id,
+                            sealed_generation,
+                            has_equality_indexes,
+                            has_range_indexes,
+                        )
+                    })
+                    .transpose()
+                    .ok()
+                    .flatten();
+                let secondary_valid = actual_secondary_digest.is_some_and(|digest| {
+                    expected.is_none_or(|entry| digest == entry.secondary_digest)
+                });
+                let (equality, range) = if secondary_valid {
+                    let equality = if has_equality_indexes {
+                        EqualityIndex::open(&dictionary_path, &posting_path)
+                            .map(Some)
+                            .map_err(EngineError::from)
+                    } else {
+                        Ok(None)
+                    };
+                    let range = if has_range_indexes {
+                        RangeIndex::open(&range_path)
+                            .map(Some)
+                            .map_err(EngineError::from)
+                    } else {
+                        Ok(None)
+                    };
+                    match (equality, range) {
+                        (Ok(equality), Ok(range)) => (equality, range),
+                        _ => {
+                            secondary_quarantined = true;
+                            (None, None)
+                        }
+                    }
+                } else {
+                    secondary_quarantined = true;
+                    (None, None)
+                };
                 sealed.push(SealedGeneration {
+                    generation: sealed_generation,
+                    core_digest: actual_core_digest,
+                    secondary_digest: actual_secondary_digest
+                        .or_else(|| expected.map(|entry| entry.secondary_digest))
+                        .unwrap_or([0; 32]),
                     primary: PrimaryIndex::open(&primary_path)?,
                     documents: DocumentTable::open(&document_path)?,
                     records: RecordSegment::open(&record_path)?,
-                    equality: if has_equality_indexes {
-                        Some(EqualityIndex::open(&dictionary_path, &posting_path)?)
-                    } else {
-                        None
-                    },
-                    range: if has_range_indexes {
-                        Some(RangeIndex::open(&range_path)?)
-                    } else {
-                        None
-                    },
+                    equality,
+                    range,
                 });
             }
         }
         let log_path = recovery_path(&directory, generation);
+        if manifest.is_some() && !log_path.exists() {
+            return Err(EngineError::Recovery(RecoveryError::Corrupt(
+                "storage manifest references missing recovery generation",
+            )));
+        }
         let (log, summary) = if log_path.exists() {
             RecoveryLog::open(&log_path, collection_id)?
         } else {
@@ -759,7 +1019,9 @@ impl CollectionStore {
             descriptor,
             directory,
             config,
+            mutation_guard: Mutex::new(()),
             state: RwLock::new(CollectionState {
+                manifest_generation,
                 log,
                 primary,
                 current_documents,
@@ -774,6 +1036,12 @@ impl CollectionStore {
             monotonic_wall_micros: AtomicI64::new(Utc::now().timestamp_micros()),
             last_expiration_cleanup_micros: AtomicI64::new(0),
             expired_documents_cleaned: AtomicU64::new(0),
+            compactions_completed: AtomicU64::new(0),
+            compaction_bytes_reclaimed: AtomicU64::new(0),
+            pending_reclamation_files: AtomicU64::new(pending_reclamation),
+            secondary_quarantined: AtomicBool::new(secondary_quarantined),
+            disk_pressure: AtomicBool::new(false),
+            last_disk_check_micros: AtomicI64::new(0),
             degraded_reason: Mutex::new(None),
         })
     }
@@ -785,6 +1053,10 @@ impl CollectionStore {
     ) -> Result<Document, EngineError> {
         let commit_time = self.now_micros();
         let effective_expiration = expiration_at(&self.descriptor, expiration, commit_time)?;
+        let _mutation = self
+            .mutation_guard
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
         let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
         self.ensure_writable()?;
         let existing = state.resolve(&prepared.key)?;
@@ -886,6 +1158,11 @@ impl CollectionStore {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<QueryResult, EngineError> {
+        if self.secondary_quarantined.load(Ordering::Acquire) {
+            return Err(EngineError::Equality(EqualityError::Corrupt(
+                "secondary indexes are quarantined",
+            )));
+        }
         let compiled = compile_expression(&self.descriptor, expression)?;
         if !expression_has_index_anchor(&compiled) || expression_has_negated_residual(&compiled) {
             return Err(EngineError::Schema(
@@ -1064,6 +1341,10 @@ impl CollectionStore {
         key: &[u8],
         allow_expired: bool,
     ) -> Result<Option<DocumentMetadata>, EngineError> {
+        let _mutation = self
+            .mutation_guard
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
         let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
         self.ensure_writable()?;
         let Some(existing) = state.resolve(key)? else {
@@ -1476,6 +1757,18 @@ impl CollectionStore {
             .transpose()?;
         let documents = DocumentTable::open(&document_path)?;
         let records = RecordSegment::open(&record_path)?;
+        let core_digest = core_bundle_digest(
+            &self.directory,
+            *self.descriptor.collection_id.as_bytes(),
+            generation,
+        )?;
+        let secondary_digest = secondary_bundle_digest(
+            &self.directory,
+            *self.descriptor.collection_id.as_bytes(),
+            generation,
+            has_equality_indexes,
+            has_range_indexes,
+        )?;
 
         let next_generation = generation
             .checked_add(1)
@@ -1535,7 +1828,40 @@ impl CollectionStore {
         } else {
             None
         };
+        let next_manifest_generation = state
+            .manifest_generation
+            .checked_add(1)
+            .ok_or(EngineError::ResourceExhausted)?;
+        let mut manifest_entries = state
+            .sealed
+            .iter()
+            .map(|sealed| ManifestGeneration {
+                generation: sealed.generation,
+                has_equality: has_equality_indexes,
+                has_range: has_range_indexes,
+                core_digest: sealed.core_digest,
+                secondary_digest: sealed.secondary_digest,
+            })
+            .collect::<Vec<_>>();
+        manifest_entries.push(ManifestGeneration {
+            generation,
+            has_equality: has_equality_indexes,
+            has_range: has_range_indexes,
+            core_digest,
+            secondary_digest,
+        });
+        StorageManifest::publish(
+            &self.directory,
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_manifest_generation,
+            next_generation,
+            &manifest_entries,
+        )?;
         state.sealed.push(SealedGeneration {
+            generation,
+            core_digest,
+            secondary_digest,
             primary,
             documents,
             records,
@@ -1547,9 +1873,398 @@ impl CollectionStore {
         state.current_documents = next_documents;
         state.equality = next_equality;
         state.range = next_range;
+        state.manifest_generation = next_manifest_generation;
+        let pending = reclaim_obsolete_auxiliary_files(&self.directory, next_generation, true)?
+            .saturating_add(reclaim_old_storage_manifests(
+                &self.directory,
+                next_manifest_generation,
+            )?);
+        self.pending_reclamation_files
+            .store(pending, Ordering::Release);
         self.durable_sequence
             .store(maximum_sequence, Ordering::Release);
         Ok(())
+    }
+
+    fn compact(&self) -> Result<CompactionReport, EngineError> {
+        let _mutations = self
+            .mutation_guard
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
+        {
+            let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
+            if state.primary.entry_count() != 0 {
+                self.seal(&mut state)?;
+            }
+        }
+        // The maintenance mutation gate keeps this generation stable while a shared state
+        // guard allows point and secondary readers to continue during the long rewrite.
+        let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let input_generations =
+            u64::try_from(state.sealed.len()).map_err(|_| EngineError::ResourceExhausted)?;
+        if state.sealed.is_empty() {
+            return Ok(CompactionReport {
+                input_generations,
+                output_generations: input_generations,
+                live_documents: self.live_documents.load(Ordering::Relaxed),
+                input_bytes: state
+                    .sealed
+                    .iter()
+                    .map(sealed_generation_bytes)
+                    .fold(0_u64, u64::saturating_add),
+                output_bytes: state
+                    .sealed
+                    .iter()
+                    .map(sealed_generation_bytes)
+                    .fold(0_u64, u64::saturating_add),
+                manifest_generation: state.manifest_generation,
+                ..CompactionReport::default()
+            });
+        }
+
+        let input_bytes = state
+            .sealed
+            .iter()
+            .map(sealed_generation_bytes)
+            .fold(0_u64, u64::saturating_add);
+        if input_bytes > self.config.compaction_max_input_bytes {
+            return Err(EngineError::ResourceExhausted);
+        }
+        let compaction_required = self
+            .config
+            .minimum_free_disk_bytes
+            .saturating_add(self.config.emergency_reserve_bytes)
+            .saturating_add(input_bytes);
+        if fs2::available_space(&self.directory)? < compaction_required {
+            self.disk_pressure.store(true, Ordering::Release);
+            return Err(EngineError::DiskFull);
+        }
+        let now = self.now_micros();
+        let maximum_document_id = self
+            .next_document_id
+            .load(Ordering::Acquire)
+            .saturating_sub(1);
+        let mut record_count = 0_usize;
+        let mut aligned_record_bytes = 0_usize;
+        let mut key_bytes = 0_usize;
+        let mut minimum_document_id = u64::MAX;
+        let mut maximum_live_document_id = 0_u64;
+        let mut minimum_sequence = u64::MAX;
+        let mut maximum_sequence = 0_u64;
+        for document_id in 1..=maximum_document_id {
+            let Some((key, record)) =
+                current_live_record(&state, &self.descriptor, document_id, now)?
+            else {
+                continue;
+            };
+            record_count = record_count
+                .checked_add(1)
+                .ok_or(EngineError::ResourceExhausted)?;
+            aligned_record_bytes = aligned_record_bytes
+                .checked_add(align8(record.bytes().len()).ok_or(EngineError::ResourceExhausted)?)
+                .ok_or(EngineError::ResourceExhausted)?;
+            key_bytes = key_bytes
+                .checked_add(key.len())
+                .ok_or(EngineError::ResourceExhausted)?;
+            let metadata = record.metadata();
+            minimum_document_id = minimum_document_id.min(document_id);
+            maximum_live_document_id = maximum_live_document_id.max(document_id);
+            minimum_sequence = minimum_sequence.min(metadata.commit_sequence);
+            maximum_sequence = maximum_sequence.max(metadata.commit_sequence);
+        }
+
+        let generation = state.log.generation();
+        let has_equality_indexes = self
+            .descriptor
+            .schema
+            .fields
+            .iter()
+            .any(|field| !field.key && field.index.is_some());
+        let has_range_indexes = self.descriptor.schema.fields.iter().any(is_range_indexed);
+        let output_paths = [
+            immutable_path(&self.directory, "records", generation),
+            immutable_path(&self.directory, "primary", generation),
+            immutable_path(&self.directory, "documents", generation),
+            immutable_path(&self.directory, "dictionary", generation),
+            immutable_path(&self.directory, "postings", generation),
+            immutable_path(&self.directory, "range", generation),
+        ];
+        for path in &output_paths {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+
+        let compacted = if record_count == 0 {
+            None
+        } else {
+            let record_path = &output_paths[0];
+            let primary_path = &output_paths[1];
+            let document_path = &output_paths[2];
+            let dictionary_path = &output_paths[3];
+            let posting_path = &output_paths[4];
+            let range_path = &output_paths[5];
+            let mut records = RecordSegmentBuilder::create(
+                record_path,
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                generation,
+                record_count,
+                aligned_record_bytes,
+                minimum_document_id,
+                maximum_live_document_id,
+                minimum_sequence,
+                maximum_sequence,
+            )?;
+            let mut documents = DocumentTableBuilder::create(
+                document_path,
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                generation,
+                minimum_document_id,
+                maximum_live_document_id,
+            )?;
+            let mut primary = ImmutablePrimaryBuilder::create(
+                primary_path,
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                generation,
+                u64::try_from(record_count).map_err(|_| EngineError::ResourceExhausted)?,
+                key_bytes,
+            )?;
+            let secondary_budget = self.config.compaction_memory_budget_bytes / 2;
+            let mut equality = has_equality_indexes.then(|| EqualityBuilder::new(secondary_budget));
+            let mut range = has_range_indexes.then(|| RangeBuilder::new(secondary_budget));
+            let mut budget = MaintenanceBudget::new(
+                self.config.compaction_io_bytes_per_second,
+                self.config.compaction_cpu_yield_documents,
+            );
+            for document_id in 1..=maximum_document_id {
+                let Some((key, record)) =
+                    current_live_record(&state, &self.descriptor, document_id, now)?
+                else {
+                    budget.processed_document(0);
+                    continue;
+                };
+                budget.processed_document(record.bytes().len());
+                let location = records.append(record.bytes())?;
+                let metadata = record.metadata();
+                documents.insert(DocumentTableEntry {
+                    document_id,
+                    record_file_ordinal: 0,
+                    flags: 1,
+                    record_offset: location.record_offset,
+                    record_length: location.record_length,
+                    schema_version: metadata.schema_version,
+                    document_version: metadata.document_version,
+                })?;
+                primary.insert(&key, document_id, false)?;
+                if let Some(builder) = equality.as_mut() {
+                    add_record_equality_terms(&self.descriptor, record, document_id, builder)?;
+                }
+                if let Some(builder) = range.as_mut() {
+                    for entry in record_range_entries(&self.descriptor, record, document_id)? {
+                        builder.add(entry)?;
+                    }
+                }
+            }
+            records.publish()?;
+            documents.publish()?;
+            let (_, primary) = primary.publish()?;
+            let equality = equality
+                .map(|builder| {
+                    builder
+                        .publish(
+                            dictionary_path,
+                            posting_path,
+                            *self.descriptor.collection_id.as_bytes(),
+                            self.descriptor.schema.version,
+                            generation,
+                        )
+                        .map(|(_, index)| index)
+                })
+                .transpose()?;
+            let range = range
+                .map(|builder| {
+                    builder
+                        .publish(
+                            range_path,
+                            *self.descriptor.collection_id.as_bytes(),
+                            self.descriptor.schema.version,
+                            generation,
+                        )
+                        .map(|(_, index)| index)
+                })
+                .transpose()?;
+            let core_digest = core_bundle_digest(
+                &self.directory,
+                *self.descriptor.collection_id.as_bytes(),
+                generation,
+            )?;
+            let secondary_digest = secondary_bundle_digest(
+                &self.directory,
+                *self.descriptor.collection_id.as_bytes(),
+                generation,
+                has_equality_indexes,
+                has_range_indexes,
+            )?;
+            Some(SealedGeneration {
+                generation,
+                core_digest,
+                secondary_digest,
+                primary,
+                documents: DocumentTable::open(document_path)?,
+                records: RecordSegment::open(record_path)?,
+                equality,
+                range,
+            })
+        };
+
+        let next_generation = generation
+            .checked_add(1)
+            .ok_or(EngineError::ResourceExhausted)?;
+        let next_log = RecoveryLog::create(
+            &recovery_path(&self.directory, next_generation),
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_generation,
+            self.config.recovery_log_bytes,
+        )?;
+        let next_primary = MutablePrimaryDelta::create(
+            &self.directory.join(format!(
+                "primary-delta-g{next_generation:020}-r{}.srt",
+                Uuid::new_v4().simple()
+            )),
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_generation,
+            self.config.primary_delta_bytes,
+        )?;
+        let next_documents = MutableDocumentDelta::create(
+            &self.directory.join(format!(
+                "document-delta-g{next_generation:020}-r{}.srt",
+                Uuid::new_v4().simple()
+            )),
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_generation,
+            (self.config.primary_delta_bytes / 4).max(64 * 1024),
+        )?;
+        let next_equality = if has_equality_indexes {
+            Some(MutableEqualityDelta::create(
+                &self.directory.join(format!(
+                    "equality-delta-g{next_generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                next_generation,
+                self.config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
+        let next_range = if has_range_indexes {
+            Some(MutableRangeDelta::create(
+                &self.directory.join(format!(
+                    "range-delta-g{next_generation:020}-r{}.srt",
+                    Uuid::new_v4().simple()
+                )),
+                *self.descriptor.collection_id.as_bytes(),
+                self.descriptor.schema.version,
+                next_generation,
+                self.config.primary_delta_bytes,
+            )?)
+        } else {
+            None
+        };
+        let next_manifest_generation = state
+            .manifest_generation
+            .checked_add(1)
+            .ok_or(EngineError::ResourceExhausted)?;
+        let manifest_entries = compacted
+            .as_ref()
+            .map(|sealed| ManifestGeneration {
+                generation,
+                has_equality: sealed.equality.is_some(),
+                has_range: sealed.range.is_some(),
+                core_digest: sealed.core_digest,
+                secondary_digest: sealed.secondary_digest,
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        StorageManifest::publish(
+            &self.directory,
+            *self.descriptor.collection_id.as_bytes(),
+            self.descriptor.schema.version,
+            next_manifest_generation,
+            next_generation,
+            &manifest_entries,
+        )?;
+
+        let retired_generations = state
+            .sealed
+            .iter()
+            .map(|sealed| sealed.generation)
+            .collect::<Vec<_>>();
+        let output_bytes = compacted.as_ref().map_or(0, sealed_generation_bytes);
+        let bytes_reclaimed = input_bytes.saturating_sub(output_bytes);
+        drop(state);
+
+        let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
+        state.sealed = compacted.into_iter().collect();
+        state.log = next_log;
+        state.primary = next_primary;
+        state.current_documents = next_documents;
+        state.equality = next_equality;
+        state.range = next_range;
+        state.manifest_generation = next_manifest_generation;
+        self.secondary_quarantined.store(false, Ordering::Release);
+        drop(state);
+
+        let mut pending_reclamation = 0_u64;
+        for retired in retired_generations {
+            for kind in [
+                "records",
+                "primary",
+                "documents",
+                "dictionary",
+                "postings",
+                "range",
+            ] {
+                let path = immutable_path(&self.directory, kind, retired);
+                if let Err(error) = remove_reclaimable_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    pending_reclamation = pending_reclamation.saturating_add(1);
+                }
+            }
+        }
+        self.pending_reclamation_files.store(
+            pending_reclamation
+                .saturating_add(reclaim_obsolete_auxiliary_files(
+                    &self.directory,
+                    next_generation,
+                    true,
+                )?)
+                .saturating_add(reclaim_old_storage_manifests(
+                    &self.directory,
+                    next_manifest_generation,
+                )?),
+            Ordering::Release,
+        );
+        self.compactions_completed.fetch_add(1, Ordering::Relaxed);
+        self.compaction_bytes_reclaimed
+            .fetch_add(bytes_reclaimed, Ordering::Relaxed);
+        Ok(CompactionReport {
+            input_generations,
+            output_generations: u64::from(record_count != 0),
+            live_documents: u64::try_from(record_count).unwrap_or(u64::MAX),
+            input_bytes,
+            output_bytes,
+            bytes_reclaimed,
+            manifest_generation: next_manifest_generation,
+        })
     }
 
     fn status(&self) -> Result<CollectionStorageStatus, EngineError> {
@@ -1568,6 +2283,12 @@ impl CollectionStore {
             live_documents: self.live_documents.load(Ordering::Relaxed),
             mapped_bytes: mapped_bytes(&state),
             expired_documents_cleaned: self.expired_documents_cleaned.load(Ordering::Relaxed),
+            sealed_generations: u64::try_from(state.sealed.len()).unwrap_or(u64::MAX),
+            compactions_completed: self.compactions_completed.load(Ordering::Relaxed),
+            compaction_bytes_reclaimed: self.compaction_bytes_reclaimed.load(Ordering::Relaxed),
+            pending_reclamation_files: self.pending_reclamation_files.load(Ordering::Acquire),
+            secondary_quarantined: self.secondary_quarantined.load(Ordering::Acquire),
+            disk_pressure_read_only: self.disk_pressure.load(Ordering::Acquire),
             degraded_reason: self
                 .degraded_reason
                 .lock()
@@ -1577,6 +2298,10 @@ impl CollectionStore {
     }
 
     fn ensure_writable(&self) -> Result<(), EngineError> {
+        self.refresh_disk_pressure()?;
+        if self.disk_pressure.load(Ordering::Acquire) {
+            return Err(EngineError::DiskFull);
+        }
         if self
             .degraded_reason
             .lock()
@@ -1587,6 +2312,30 @@ impl CollectionStore {
         } else {
             Ok(())
         }
+    }
+
+    fn refresh_disk_pressure(&self) -> Result<(), EngineError> {
+        const CHECK_INTERVAL_MICROS: i64 = 1_000_000;
+        let now = self.now_micros();
+        let previous = self.last_disk_check_micros.load(Ordering::Acquire);
+        if now.saturating_sub(previous) < CHECK_INTERVAL_MICROS {
+            return Ok(());
+        }
+        if self
+            .last_disk_check_micros
+            .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let available = fs2::available_space(&self.directory)?;
+        let required = self
+            .config
+            .minimum_free_disk_bytes
+            .saturating_add(self.config.emergency_reserve_bytes);
+        self.disk_pressure
+            .store(available < required, Ordering::Release);
+        Ok(())
     }
 
     fn now_micros(&self) -> i64 {
@@ -1686,6 +2435,74 @@ impl CollectionState {
     }
 }
 
+fn current_live_record<'a>(
+    state: &'a CollectionState,
+    descriptor: &CollectionDescriptor,
+    document_id: u64,
+    now: i64,
+) -> Result<Option<(Vec<u8>, RecordView<'a>)>, EngineError> {
+    let Some(entry) = state.resolve_document_id(document_id)? else {
+        return Ok(None);
+    };
+    let record = state.record(entry)?;
+    let metadata = record.metadata();
+    if metadata.tombstone
+        || metadata
+            .effective_expiration_utc_micros
+            .is_some_and(|expiration| now >= expiration)
+    {
+        return Ok(None);
+    }
+    let key_field = descriptor
+        .schema
+        .fields
+        .iter()
+        .find(|field| field.key)
+        .ok_or(EngineError::Schema("schema primary key missing"))?;
+    let key = canonical_key_value(
+        &record
+            .field(key_field.field_id)?
+            .ok_or(EngineError::Schema("stored primary key missing"))?
+            .decode()?,
+    )?;
+    let Some(current) = state.resolve(&key)? else {
+        return Ok(None);
+    };
+    if resolved_document_id(current) != document_id {
+        return Ok(None);
+    }
+    let current_metadata = state.metadata(current)?;
+    if current_metadata.commit_sequence != metadata.commit_sequence
+        || current_metadata.document_version != metadata.document_version
+    {
+        return Ok(None);
+    }
+    Ok(Some((key, record)))
+}
+
+fn resolved_document_id(entry: ResolvedEntry) -> u64 {
+    match entry {
+        ResolvedEntry::Mutable(entry) => entry.document_id,
+        ResolvedEntry::Sealed { document_id, .. } => document_id,
+    }
+}
+
+fn sealed_generation_bytes(sealed: &SealedGeneration) -> u64 {
+    [
+        sealed.primary.mapped_bytes(),
+        sealed.documents.mapped_bytes(),
+        sealed.records.mapped_bytes(),
+        sealed
+            .equality
+            .as_ref()
+            .map_or(0, EqualityIndex::mapped_bytes),
+        sealed.range.as_ref().map_or(0, RangeIndex::mapped_bytes),
+    ]
+    .into_iter()
+    .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
+    .fold(0_u64, u64::saturating_add)
+}
+
 fn recovery_path(directory: &Path, generation: u64) -> PathBuf {
     directory.join(format!("recovery-g{generation:020}.srt"))
 }
@@ -1778,18 +2595,177 @@ fn recovery_generations(directory: &Path) -> Result<Vec<u64>, EngineError> {
     }
     generations.sort_unstable();
     generations.dedup();
-    for (index, generation) in generations.iter().copied().enumerate() {
-        if generation
-            != u64::try_from(index)
-                .map_err(|_| EngineError::ResourceExhausted)?
-                .saturating_add(1)
+    Ok(generations)
+}
+
+fn has_document_storage(directory: &Path) -> Result<bool, EngineError> {
+    if !directory.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (name.starts_with("recovery-g") || name.starts_with("storage-manifest-g"))
+            && name.ends_with(".srt")
         {
-            return Err(EngineError::Recovery(RecoveryError::Corrupt(
-                "non-contiguous recovery generations",
-            )));
+            return Ok(true);
         }
     }
-    Ok(generations)
+    Ok(false)
+}
+
+fn reclaim_unreferenced_immutable(
+    directory: &Path,
+    active_generations: &[u64],
+) -> Result<u64, EngineError> {
+    let active = active_generations.iter().copied().collect::<HashSet<_>>();
+    let mut pending = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_immutable = [
+            "records-g",
+            "primary-g",
+            "documents-g",
+            "dictionary-g",
+            "postings-g",
+            "range-g",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+        if !is_immutable {
+            continue;
+        }
+        let Some(generation) = name
+            .rsplit_once("-g")
+            .and_then(|(_, value)| value.strip_suffix(".srt"))
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if !active.contains(&generation)
+            && let Err(error) = remove_reclaimable_file(&entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            pending = pending.saturating_add(1);
+        }
+    }
+    Ok(pending)
+}
+
+fn reclaim_obsolete_auxiliary_files(
+    directory: &Path,
+    active_recovery_generation: u64,
+    preserve_active_deltas: bool,
+) -> Result<u64, EngineError> {
+    let active_generation_marker = format!("-g{active_recovery_generation:020}");
+    let mut pending = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let recovery = name.starts_with("recovery-g") && name.ends_with(".srt");
+        let interrupted_temporary = name.starts_with('.') && name.contains(".tmp-");
+        let delta = [
+            "primary-delta-g",
+            "document-delta-g",
+            "equality-delta-g",
+            "range-delta-g",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+        let obsolete = interrupted_temporary
+            || (recovery && !name.contains(&active_generation_marker))
+            || (delta && (!preserve_active_deltas || !name.contains(&active_generation_marker)));
+        if obsolete
+            && let Err(error) = remove_reclaimable_file(&entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            pending = pending.saturating_add(1);
+        }
+    }
+    Ok(pending)
+}
+
+fn reclaim_old_storage_manifests(
+    directory: &Path,
+    active_manifest_generation: u64,
+) -> Result<u64, EngineError> {
+    let active_name = format!("storage-manifest-g{active_manifest_generation:020}.srt");
+    let mut pending = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("storage-manifest-g")
+            && name.ends_with(".srt")
+            && name != active_name
+            && let Err(error) = remove_reclaimable_file(&entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            pending = pending.saturating_add(1);
+        }
+    }
+    Ok(pending)
+}
+
+fn remove_reclaimable_file(path: &Path) -> std::io::Result<()> {
+    if std::env::var("SROTARA_RECLAIM_FAIL").as_deref() == Ok("1") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected reclamation failure",
+        ));
+    }
+    fs::remove_file(path)
+}
+
+#[derive(Debug)]
+struct MaintenanceBudget {
+    io_bytes_per_second: u64,
+    yield_documents: usize,
+    documents: usize,
+    bytes: u64,
+    started: Instant,
+}
+
+impl MaintenanceBudget {
+    fn new(io_bytes_per_second: u64, yield_documents: usize) -> Self {
+        Self {
+            io_bytes_per_second,
+            yield_documents,
+            documents: 0,
+            bytes: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn processed_document(&mut self, bytes: usize) {
+        self.documents = self.documents.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if self.documents % self.yield_documents == 0 {
+            thread::yield_now();
+        }
+        if self.io_bytes_per_second == 0 || self.bytes < 1024 * 1024 {
+            return;
+        }
+        let expected =
+            StdDuration::from_secs_f64(self.bytes as f64 / self.io_bytes_per_second as f64);
+        let elapsed = self.started.elapsed();
+        if expected > elapsed {
+            thread::sleep((expected - elapsed).min(StdDuration::from_millis(250)));
+        }
+    }
 }
 
 fn sealed_metadata_for_key(
@@ -3083,6 +4059,7 @@ mod tests {
         let config = EngineConfig {
             recovery_log_bytes: 1024 * 1024,
             primary_delta_bytes: 1024 * 1024,
+            ..EngineConfig::default()
         };
         {
             let engine =
@@ -3136,6 +4113,7 @@ mod tests {
             EngineConfig {
                 recovery_log_bytes: 1024 * 1024,
                 primary_delta_bytes: 1024 * 1024,
+                ..EngineConfig::default()
             },
         )
         .expect("engine");
@@ -3175,6 +4153,7 @@ mod tests {
         let config = EngineConfig {
             recovery_log_bytes: 64 * 1024,
             primary_delta_bytes: 64 * 1024,
+            ..EngineConfig::default()
         };
         {
             let engine =
@@ -3201,7 +4180,20 @@ mod tests {
             assert_eq!(replaced.metadata.document_version, 2);
             engine.flush_all().expect("flush");
         }
-        let engine = DocumentEngine::open(root.path(), catalog, config).expect("restart");
+        let engine =
+            DocumentEngine::open(root.path(), Arc::clone(&catalog), config).expect("restart");
+        let before = engine.status("Documents").expect("before compaction");
+        assert!(before.sealed_generations > 1);
+        let compacted = engine
+            .compact_collection("Documents")
+            .expect("compact generations");
+        assert!(compacted.input_generations > 1);
+        assert_eq!(compacted.output_generations, 1);
+        assert_eq!(compacted.live_documents, 180);
+        assert!(compacted.bytes_reclaimed > 0);
+        let after = engine.status("Documents").expect("after compaction");
+        assert_eq!(after.sealed_generations, 1);
+        assert_eq!(after.compactions_completed, 1);
         for index in [0, 1, 89, 179] {
             let document = engine
                 .get(
@@ -3261,6 +4253,21 @@ mod tests {
             )
             .expect("insert after restart");
         assert_eq!(inserted.metadata.document_id, 181);
+        drop(engine);
+        let reopened =
+            DocumentEngine::open(root.path(), catalog, config).expect("compacted restart");
+        assert_eq!(
+            reopened
+                .get(
+                    "Documents",
+                    &PrimaryKey::String("record-0000".to_owned()),
+                    &[],
+                )
+                .expect("compacted get")
+                .metadata
+                .document_version,
+            2
+        );
     }
 
     #[test]

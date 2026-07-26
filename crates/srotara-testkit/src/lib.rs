@@ -36,6 +36,20 @@ pub struct TestServerOptions {
     pub recovery_log_bytes: usize,
     /// Mapped primary-delta bytes for active test collections.
     pub primary_delta_bytes: usize,
+    /// Immutable generation count that triggers background compaction.
+    pub compaction_generation_trigger: usize,
+    /// Maximum active immutable bytes admitted by one compaction.
+    pub compaction_max_input_bytes: u64,
+    /// Combined heap admission for immutable secondary builders.
+    pub compaction_memory_budget_bytes: usize,
+    /// Approximate sequential maintenance bandwidth; zero is unlimited.
+    pub compaction_io_bytes_per_second: u64,
+    /// Documents processed between cooperative scheduler yields.
+    pub compaction_cpu_yield_documents: usize,
+    /// Free bytes kept ahead of writes and maintenance.
+    pub minimum_free_disk_bytes: u64,
+    /// Additional protected emergency reserve.
+    pub emergency_reserve_bytes: u64,
     /// Unique logical node identity.
     pub node_id: String,
     /// Bootstrap collections reconciled before readiness.
@@ -54,6 +68,13 @@ impl Default for TestServerOptions {
             max_decoding_message_bytes: 65_536,
             recovery_log_bytes: 4 * 1024 * 1024,
             primary_delta_bytes: 4 * 1024 * 1024,
+            compaction_generation_trigger: 8,
+            compaction_max_input_bytes: 16 * 1024 * 1024 * 1024,
+            compaction_memory_budget_bytes: 256 * 1024 * 1024,
+            compaction_io_bytes_per_second: 0,
+            compaction_cpu_yield_documents: 4_096,
+            minimum_free_disk_bytes: 0,
+            emergency_reserve_bytes: 0,
             node_id: format!("test-node-{}", Uuid::new_v4()),
             collections: Vec::new(),
             environment: BTreeMap::new(),
@@ -95,6 +116,13 @@ struct StorageConfig {
     recovery_log_bytes: usize,
     primary_delta_bytes: usize,
     flush_interval_ms: u64,
+    compaction_generation_trigger: usize,
+    compaction_max_input_bytes: u64,
+    compaction_memory_budget_bytes: usize,
+    compaction_io_bytes_per_second: u64,
+    compaction_cpu_yield_documents: usize,
+    minimum_free_disk_bytes: u64,
+    emergency_reserve_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -405,6 +433,13 @@ pub fn write_config(
             recovery_log_bytes: options.recovery_log_bytes,
             primary_delta_bytes: options.primary_delta_bytes,
             flush_interval_ms: 10,
+            compaction_generation_trigger: options.compaction_generation_trigger,
+            compaction_max_input_bytes: options.compaction_max_input_bytes,
+            compaction_memory_budget_bytes: options.compaction_memory_budget_bytes,
+            compaction_io_bytes_per_second: options.compaction_io_bytes_per_second,
+            compaction_cpu_yield_documents: options.compaction_cpu_yield_documents,
+            minimum_free_disk_bytes: options.minimum_free_disk_bytes,
+            emergency_reserve_bytes: options.emergency_reserve_bytes,
         },
         shutdown_grace_ms: 5_000,
         log: LogConfig {

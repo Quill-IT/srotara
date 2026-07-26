@@ -18,6 +18,8 @@ service CollectionService {
   rpc GetCollectionOperation(GetCollectionOperationRequest) returns (CollectionOperation);
   rpc GetCollectionStatus(GetCollectionStatusRequest) returns (CollectionStatus);
   rpc GetStorageStatus(GetStorageStatusRequest) returns (StorageStatus);
+  rpc StartStorageMaintenance(StartStorageMaintenanceRequest) returns (StorageMaintenanceOperation);
+  rpc GetStorageMaintenance(GetStorageMaintenanceRequest) returns (StorageMaintenanceOperation);
 }
 
 service DocumentService {
@@ -93,6 +95,7 @@ enum ErrorCode {
   ERROR_CODE_FLUSH_FAILED = 21;
   ERROR_CODE_CURSOR_INVALID = 22;
   ERROR_CODE_DEADLINE_EXCEEDED = 23;
+  ERROR_CODE_MAINTENANCE_OPERATION_NOT_FOUND = 24;
 }
 
 message ErrorDetail {
@@ -230,6 +233,37 @@ message GetCollectionStatusRequest {
 
 message GetStorageStatusRequest {}
 
+enum StorageMaintenanceKind {
+  STORAGE_MAINTENANCE_KIND_UNSPECIFIED = 0;
+  STORAGE_MAINTENANCE_KIND_FLUSH = 1;
+  STORAGE_MAINTENANCE_KIND_COMPACT = 2;
+  STORAGE_MAINTENANCE_KIND_REBUILD_SECONDARY = 3;
+}
+
+message StartStorageMaintenanceRequest {
+  string collection = 1;
+  StorageMaintenanceKind kind = 2;
+}
+
+message GetStorageMaintenanceRequest {
+  string operation_id = 1;
+}
+
+message StorageMaintenanceOperation {
+  string operation_id = 1;
+  string collection = 2;
+  StorageMaintenanceKind kind = 3;
+  OperationState state = 4;
+  string message = 5;
+  uint64 input_generations = 6;
+  uint64 output_generations = 7;
+  uint64 input_bytes = 8;
+  uint64 output_bytes = 9;
+  uint64 bytes_reclaimed = 10;
+  uint64 manifest_generation = 11;
+  string request_id = 12;
+}
+
 message CollectionResponse {
   CollectionDescriptor collection = 1;
   string request_id = 2;
@@ -265,6 +299,11 @@ message CollectionStatus {
   string degraded_reason = 11;
   string request_id = 12;
   uint64 expired_documents_cleaned = 13;
+  uint64 sealed_generations = 14;
+  uint64 compactions_completed = 15;
+  uint64 compaction_bytes_reclaimed = 16;
+  bool secondary_quarantined = 17;
+  bool disk_pressure_read_only = 18;
 }
 
 message StorageStatus {

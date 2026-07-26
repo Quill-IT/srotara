@@ -1,7 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -20,8 +20,8 @@ use srotara_api::{API_VERSION, STORAGE_FORMAT_VERSION};
 use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_engine::{
-    Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput, PrimaryKey,
-    QueryResult,
+    CompactionReport, Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput,
+    PrimaryKey, QueryResult,
 };
 use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -50,6 +50,8 @@ pub struct ServiceState {
     batch_queries_total: Arc<AtomicU64>,
     batch_query_failures_total: Arc<AtomicU64>,
     batch_queries_in_flight: Arc<AtomicU64>,
+    maintenance_permits: Arc<Semaphore>,
+    maintenance_operations: Arc<Mutex<HashMap<String, api::StorageMaintenanceOperation>>>,
 }
 
 impl ServiceState {
@@ -74,6 +76,8 @@ impl ServiceState {
             batch_queries_total: Arc::new(AtomicU64::new(0)),
             batch_query_failures_total: Arc::new(AtomicU64::new(0)),
             batch_queries_in_flight: Arc::new(AtomicU64::new(0)),
+            maintenance_permits: Arc::new(Semaphore::new(1)),
+            maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -187,6 +191,8 @@ impl LifecycleService for ServiceState {
                     "ttl-cleanup-v1".to_owned(),
                     "query-correlated-batch-v1".to_owned(),
                     "query-streaming-backpressure-v1".to_owned(),
+                    "storage-manifest-v1".to_owned(),
+                    "storage-maintenance-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
                 durability_mode: "CACHE_ASYNC".to_owned(),
@@ -437,13 +443,24 @@ impl CollectionService for ServiceState {
                 visible_sequence: storage.visible_sequence,
                 durable_sequence: storage.durable_sequence,
                 mutable_segment_state: format!("mapped-generation-{}", storage.generation),
-                index_state: "primary-ready".to_owned(),
-                pending_reclamation: status.pending_reclamation,
+                index_state: if storage.secondary_quarantined {
+                    "secondary-quarantined".to_owned()
+                } else {
+                    "primary-secondary-ready".to_owned()
+                },
+                pending_reclamation: status
+                    .pending_reclamation
+                    .saturating_add(storage.pending_reclamation_files),
                 degraded_reason: storage
                     .degraded_reason
                     .or(status.degraded_reason)
                     .unwrap_or_default(),
                 expired_documents_cleaned: storage.expired_documents_cleaned,
+                sealed_generations: storage.sealed_generations,
+                compactions_completed: storage.compactions_completed,
+                compaction_bytes_reclaimed: storage.compaction_bytes_reclaimed,
+                secondary_quarantined: storage.secondary_quarantined,
+                disk_pressure_read_only: storage.disk_pressure_read_only,
                 request_id: request_id.clone(),
             },
             &request_id,
@@ -475,6 +492,160 @@ impl CollectionService for ServiceState {
             },
             &request_id,
         ))
+    }
+
+    async fn start_storage_maintenance(
+        &self,
+        request: Request<api::StartStorageMaintenanceRequest>,
+    ) -> Result<Response<api::StorageMaintenanceOperation>, Status> {
+        const MAX_RETAINED_OPERATIONS: usize = 4_096;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let kind = api::StorageMaintenanceKind::try_from(input.kind).map_err(|_| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "storage maintenance kind is invalid",
+                request_id.clone(),
+                false,
+            )
+        })?;
+        if kind == api::StorageMaintenanceKind::Unspecified || input.collection.is_empty() {
+            return Err(typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "storage maintenance collection and kind are required",
+                request_id,
+                false,
+            ));
+        }
+        let collection = input.collection;
+        let catalog_collection = collection.clone();
+        self.catalog_call(&request_id, move |catalog| catalog.get(&catalog_collection))
+            .await?;
+        let operation_id = Uuid::new_v4().to_string();
+        let operation = api::StorageMaintenanceOperation {
+            operation_id: operation_id.clone(),
+            collection: collection.clone(),
+            kind: kind as i32,
+            state: api::OperationState::Pending as i32,
+            message: "accepted".to_owned(),
+            input_generations: 0,
+            output_generations: 0,
+            input_bytes: 0,
+            output_bytes: 0,
+            bytes_reclaimed: 0,
+            manifest_generation: 0,
+            request_id: request_id.clone(),
+        };
+        {
+            let mut operations = self.maintenance_operations.lock().map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "maintenance operation state unavailable",
+                    request_id.clone(),
+                    true,
+                )
+            })?;
+            if operations.len() >= MAX_RETAINED_OPERATIONS {
+                return Err(typed_status(
+                    Code::ResourceExhausted,
+                    api::ErrorCode::ResourceExhausted,
+                    "maintenance operation history is full",
+                    request_id,
+                    true,
+                ));
+            }
+            operations.insert(operation_id.clone(), operation.clone());
+        }
+
+        let state = self.clone();
+        tokio::spawn(async move {
+            let permit = match Arc::clone(&state.maintenance_permits).acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => return,
+            };
+            let engine = Arc::clone(&state.document_engine);
+            let target = collection.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match kind {
+                    api::StorageMaintenanceKind::Flush => {
+                        engine.flush_collection(&target)?;
+                        Ok(CompactionReport::default())
+                    }
+                    api::StorageMaintenanceKind::Compact
+                    | api::StorageMaintenanceKind::RebuildSecondary => {
+                        engine.compact_collection(&target)
+                    }
+                    api::StorageMaintenanceKind::Unspecified => {
+                        Err(EngineError::Schema("storage maintenance kind"))
+                    }
+                }
+            })
+            .await;
+            let Ok(mut operations) = state.maintenance_operations.lock() else {
+                return;
+            };
+            let Some(operation) = operations.get_mut(&operation_id) else {
+                return;
+            };
+            match result {
+                Ok(Ok(report)) => {
+                    operation.state = api::OperationState::Completed as i32;
+                    operation.message = "completed".to_owned();
+                    operation.input_generations = report.input_generations;
+                    operation.output_generations = report.output_generations;
+                    operation.input_bytes = report.input_bytes;
+                    operation.output_bytes = report.output_bytes;
+                    operation.bytes_reclaimed = report.bytes_reclaimed;
+                    operation.manifest_generation = report.manifest_generation;
+                }
+                Ok(Err(error)) => {
+                    operation.state = api::OperationState::Failed as i32;
+                    operation.message = error.to_string();
+                }
+                Err(_) => {
+                    operation.state = api::OperationState::Failed as i32;
+                    operation.message = "maintenance worker failed".to_owned();
+                }
+            }
+        });
+        Ok(self.response(operation, &request_id))
+    }
+
+    async fn get_storage_maintenance(
+        &self,
+        request: Request<api::GetStorageMaintenanceRequest>,
+    ) -> Result<Response<api::StorageMaintenanceOperation>, Status> {
+        let request_id = self.request_id(&request);
+        let operation_id = request.into_inner().operation_id;
+        let mut operation = self
+            .maintenance_operations
+            .lock()
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "maintenance operation state unavailable",
+                    request_id.clone(),
+                    true,
+                )
+            })?
+            .get(&operation_id)
+            .cloned()
+            .ok_or_else(|| {
+                typed_status(
+                    Code::NotFound,
+                    api::ErrorCode::MaintenanceOperationNotFound,
+                    "maintenance operation not found",
+                    request_id.clone(),
+                    false,
+                )
+            })?;
+        operation.request_id.clone_from(&request_id);
+        Ok(self.response(operation, &request_id))
     }
 }
 
@@ -1563,12 +1734,19 @@ fn engine_error_classification(error: &EngineError) -> (Code, api::ErrorCode, &'
             "document background flush failed",
             true,
         ),
+        EngineError::DiskFull => (
+            Code::ResourceExhausted,
+            api::ErrorCode::DiskFull,
+            "configured disk headroom is exhausted",
+            true,
+        ),
         EngineError::Primary(_)
         | EngineError::Equality(_)
         | EngineError::Range(_)
         | EngineError::Recovery(_)
         | EngineError::Record(_)
-        | EngineError::RecordSegment(_) => (
+        | EngineError::RecordSegment(_)
+        | EngineError::Storage(_) => (
             Code::DataLoss,
             api::ErrorCode::StorageCorruption,
             "document storage validation failed",

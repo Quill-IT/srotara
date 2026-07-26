@@ -14,6 +14,13 @@ storage:
   recovery_log_bytes: 268435456
   primary_delta_bytes: 268435456
   flush_interval_ms: 50
+  compaction_generation_trigger: 8
+  compaction_max_input_bytes: 17179869184
+  compaction_memory_budget_bytes: 268435456
+  compaction_io_bytes_per_second: 0
+  compaction_cpu_yield_documents: 4096
+  minimum_free_disk_bytes: 1073741824
+  emergency_reserve_bytes: 268435456
 query:
   max_batch_queries: 256
   max_batch_parallelism: 16
