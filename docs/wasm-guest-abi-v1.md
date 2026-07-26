@@ -10,7 +10,9 @@ srotara_predicate_v1(frame_offset: i32, frame_length: i32) -> i32
 
 The host currently writes the frame at offset zero. Guests must use the supplied offset rather than
 assuming that value. Return `0` for false and `1` for true. Any other return value fails the query.
-Imports, WASI, and additional exports are rejected at registration.
+Imports and WASI are rejected at registration. Additional callable, memory, table, or mutable-global
+exports are rejected. The inert immutable `i32` Rust linker markers `__data_end` and `__heap_base`
+are the only allowlisted metadata exports.
 
 All integers are little-endian. Every offset and length is checked before the guest runs. The frame
 is deterministic and contains only fields declared by the immutable function version plus the
@@ -100,8 +102,8 @@ must be valid UTF-8. Order and duplicates are preserved.
 C guests can use a freestanding `wasm32` build with no standard library, no entry point, explicit
 memory export, and only `srotara_predicate_v1` exported. Rust guests use `#![no_std]`, `cdylib`, a
 panic-abort profile, and export only the ABI function and memory. AssemblyScript guests must disable
-runtime imports and extra exports. Regardless of language, registration is the authoritative ABI
-validator; source-language claims do not bypass it.
+runtime imports and capability-bearing extra exports. Regardless of language, registration is the
+authoritative ABI validator; source-language claims do not bypass it.
 
 Future batch/column predicates will use a new ABI major or a separately named export. Their addition
 will not change this row-oriented V1 frame.

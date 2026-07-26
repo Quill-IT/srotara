@@ -470,6 +470,8 @@ fn validate_module(module: &Module, limits: ExecutionLimits) -> Result<(), Funct
                 }
                 predicate = true;
             }
+            ("__data_end" | "__heap_base", ExternType::Global(global))
+                if global.content().is_i32() && global.mutability().is_const() => {}
             _ => return Err(FunctionError::InvalidModule),
         }
     }

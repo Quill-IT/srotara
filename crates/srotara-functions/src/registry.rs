@@ -655,10 +655,13 @@ mod tests {
 
         let registry = FunctionRegistry::open(root.path(), FunctionRegistryConfig::default())
             .expect("restart");
-        assert!(registry.predicate("eligible", "1.0.0").is_ok());
+        let pinned = registry.predicate("eligible", "1.0.0").expect("pin");
         registry.delete("eligible", "1.0.0").expect("delete");
-        let pinned = registry.predicate("eligible", "1.0.0");
-        assert!(matches!(pinned, Err(RegistryError::NotFound)));
+        assert_eq!(pinned.execute(&crate::empty_input_frame()), Ok(true));
+        assert!(matches!(
+            registry.predicate("eligible", "1.0.0"),
+            Err(RegistryError::NotFound)
+        ));
         drop(registry);
         let registry = FunctionRegistry::open(root.path(), FunctionRegistryConfig::default())
             .expect("restart deleted");

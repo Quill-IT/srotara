@@ -30,7 +30,8 @@ explain counters, restarts against the same data directory, executes the pinned 
 it, deletes it, and verifies discovery fails. Unit tests cover digest/import/export validation,
 typed ABI corruption, infinite loop, independent wall timeout, memory growth, deep stack, invalid
 output/trap behavior, cancellation, concurrency exhaustion, mmap lifecycle, restart, and permanent
-version non-reuse.
+version non-reuse. Checked-in freestanding Rust and C guests compile to independent Wasm modules
+and pass the same typed-field conformance vector.
 
 Run local qualification with:
 
