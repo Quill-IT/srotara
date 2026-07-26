@@ -87,6 +87,13 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         EngineConfig {
             recovery_log_bytes: config.source.storage.recovery_log_bytes,
             primary_delta_bytes: config.source.storage.primary_delta_bytes,
+            compaction_generation_trigger: config.source.storage.compaction_generation_trigger,
+            compaction_max_input_bytes: config.source.storage.compaction_max_input_bytes,
+            compaction_memory_budget_bytes: config.source.storage.compaction_memory_budget_bytes,
+            compaction_io_bytes_per_second: config.source.storage.compaction_io_bytes_per_second,
+            compaction_cpu_yield_documents: config.source.storage.compaction_cpu_yield_documents,
+            minimum_free_disk_bytes: config.source.storage.minimum_free_disk_bytes,
+            emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
         },
     )?);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -107,8 +114,8 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
             tokio::select! {
                 _ = interval.tick() => {
                     let engine = Arc::clone(&flush_engine);
-                    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || engine.flush_all()).await {
-                        error!(%error, "document_background_flush_failed");
+                    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || engine.maintain_all()).await {
+                        error!(%error, "document_background_maintenance_failed");
                     }
                 }
                 changed = flush_shutdown_rx.changed() => {

@@ -1,8 +1,8 @@
 # Srotara
 
-Srotara is a source-available, mmap-native cache engine written in Rust. Phase 2 adds typed
-document storage, primary-key CRUD, streaming ingestion, cache recovery, and immutable mapped
-sealing to the Phase 1 catalog and lifecycle foundation.
+Srotara is a source-available, mmap-native cache engine written in Rust. The current Phase 6
+foundation includes typed documents, primary and secondary indexes, correlated parallel queries,
+manifest-driven compaction, corruption isolation, and operational recovery.
 
 The server and core-engine source are licensed under the Server Side Public License,
 Version 1 (SSPL v1.0). This project is source-available and is not described as OSI open
@@ -31,11 +31,15 @@ source.
 - Real-process integration-test harness with isolated ports and directories
 - Deterministic datasets plus lifecycle, catalog, and primary-layout load tests
 - Windows x64 and Linux x64 package workflows
+- Manifest-driven record/index compaction with bounded maintenance admission and disk headroom
+- Secondary-index quarantine and online rebuild while primary reads continue
+- Public flush, compact, rebuild, and maintenance-status gRPC operations
 
-Equality query execution begins in Phase 3. Phase 4 adds typed range/residual predicates, TTL
-cleanup, deterministic document-ID ordering, and integrity-bound stateless cursors. Phase 5 adds
-bounded, completion-ordered correlated query batches over gRPC server streaming. The engine does
-not introduce a heap-wide canonical key map.
+Phase 4 added typed range/residual predicates, TTL cleanup, deterministic document-ID ordering, and
+integrity-bound stateless cursors. Phase 5 added bounded, completion-ordered correlated query
+batches over gRPC server streaming. Phase 6 adds manifest compaction, mapped-view retirement,
+secondary quarantine/rebuild, and crash-idempotent reclamation. The engine does not introduce a
+heap-wide canonical key map.
 
 ## Build
 
@@ -76,6 +80,7 @@ an OS-assigned port and an isolated temporary data directory.
 cargo test -p srotara-server --test lifecycle --locked
 cargo test -p srotara-server --test catalog --locked
 cargo test -p srotara-server --test documents --locked -- --test-threads=4
+cargo test -p srotara-server --test maintenance --locked -- --test-threads=4
 cargo test -p srotara-storage --test golden --locked
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```

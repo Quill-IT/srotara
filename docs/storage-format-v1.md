@@ -503,14 +503,51 @@ Both roles are derived from the authoritative recovery generation on restart and
 discard. Replacement/delete history can leave stale posting nodes; newest document lookup and full
 predicate validation prevent those nodes from affecting results.
 
-## 16. WebAssembly function
+## 16. Storage maintenance manifest
+
+- Filename: `storage-manifest-g%020u.srt`
+- File kind: `Manifest`
+- Block kind: `1`
+- Payload magic: `SRTSMF1\0`
+
+This per-collection document-storage manifest is separate from the catalog-owned collection schema
+manifest in Section 6. The latest filename generation is authoritative; a corrupt latest file fails
+closed rather than falling back.
+
+### 16.1 Payload header
+
+| Offset | Size | Meaning |
+|---|---:|---|
+| 0 | 8 | Magic |
+| 8 | 8 | Storage-manifest generation |
+| 16 | 8 | Active recovery generation |
+| 24 | 4 | Sealed generation count |
+| 28 | 4 | Reserved zero |
+
+The header is followed by exactly `count` fixed 80-byte entries:
+
+| Relative offset | Size | Meaning |
+|---|---:|---|
+| 0 | 8 | Immutable generation |
+| 8 | 4 | Flags: bit 0 equality bundle, bit 1 range bundle |
+| 12 | 4 | Reserved zero |
+| 16 | 32 | SHA-256 core-bundle digest |
+| 48 | 32 | SHA-256 secondary-bundle digest |
+
+Entries are strictly generation-ascending. The core digest domain is
+`srotara-generation-core-bundle-v1`, followed by generation and the label, file length, and full
+mapped-file SHA-256 for `records`, `primary`, and `documents`. The secondary digest uses domain
+`srotara-generation-secondary-bundle-v1` and the corresponding fields for the declared
+`dictionary`, `postings`, and `range` files.
+
+## 17. WebAssembly function
 
 Common kind/block kind: `12`. The payload header stores semantic version lengths, ABI version,
 resource-policy version, input-field count, argument-schema length, module length, and SHA-256.
 Variable sections store normalized name/version, declared field IDs, argument schema, policy, and
 exact module bytes. Phase 8 validates imports/exports and digest before registration.
 
-## 17. Publication and recovery protocol
+## 18. Publication and recovery protocol
 
 For a new or updated empty collection:
 
@@ -538,7 +575,7 @@ may remain pending without making the deleted collection visible. The persisted 
 retains the UUID needed to retry reclamation after restart; polling the operation or retrying the
 same delete key attempts cleanup again and publishes `COMPLETED` when it succeeds.
 
-## 18. Mmap ownership and validation
+## 19. Mmap ownership and validation
 
 - Published mappings are read-only and own the file handle.
 - Published files are never truncated or modified.
@@ -550,14 +587,14 @@ same delete key attempts cleanup again and publishes `COMPLETED` when it succeed
 - Manifest file SHA-256, collection ID, schema version, generation, and policy must match the
   authoritative catalog descriptor.
 
-## 19. Golden fixtures
+## 20. Golden fixtures
 
 `fixtures/storage-v1/` contains a deterministic mapped fixture and SHA-256 for every V1 file kind,
 plus truncated and block-checksum failures. Native Windows x64 and Linux x64 CI read the same bytes.
 The fixture collection UUID is `01234567-89ab-cdef-0123-456789abcdef`, creation sequence is `42`,
 and the catalog uses the all-zero global identity.
 
-## 20. Primary-layout benchmark decision
+## 21. Primary-layout benchmark decision
 
 `benchmark-results/phase-1-primary-layout.json` records a release-mode 1,000,000-key fixed-seed
 comparison. XXH3 materially exceeded FNV-1a and Rust `DefaultHasher` throughput on the qualification
@@ -567,7 +604,7 @@ factor alone is not a safe bound. V1 therefore freezes the stricter pair already
 core contract: 70% maximum load and a 64-probe construction/lookup bound. A build grows and
 restarts as soon as either bound would be exceeded.
 
-## 21. Phase 1 qualification evidence
+## 22. Phase 1 qualification evidence
 
 The committed JSON reports are measurements from the Windows x64 development host, not portable
 service-level guarantees:

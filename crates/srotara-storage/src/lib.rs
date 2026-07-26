@@ -616,6 +616,8 @@ fn fault_injection(file_name: &str, boundary: &str) {
         "catalog"
     } else if file_name.starts_with("manifest-g") {
         "manifest"
+    } else if file_name.starts_with("storage-manifest-g") {
+        "storage_manifest"
     } else {
         return;
     };

@@ -1,4 +1,4 @@
-name: Phase 5 CI
+name: Phase 6 CI
 
 on:
   pull_request:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phase5-ci-${{ github.ref }}
+  group: phase6-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -76,7 +76,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase5-validation-${{ github.sha }}
+          name: phase6-validation-${{ github.sha }}
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
@@ -139,7 +139,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase5-validation-${{ github.sha }}
+          name: phase6-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
@@ -239,6 +239,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: Phase 6 compaction, foreground latency, oracle, and restart load gate
+        shell: pwsh
+        run: |
+          python clients/python/maintenance_load.py `
+            --server "${{ matrix.executable }}" `
+            --records 10000 `
+            --mutation-operations 1000 `
+            --query-workers 4 `
+            --output artifacts/phase6-maintenance-load.json
+
       - name: Upload installable package and test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -253,6 +263,7 @@ jobs:
             artifacts/phase2-document-load.json
             artifacts/phase4-query-load.json
             artifacts/phase5-query-batch-load-*.json
+            artifacts/phase6-maintenance-load.json
             artifacts/integration-test-output.txt
             artifacts/test-diagnostics
           if-no-files-found: warn

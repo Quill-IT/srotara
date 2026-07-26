@@ -1,0 +1,40 @@
+{
+  "benchmark": "srotara-phase6-maintenance-load-v1",
+  "generated_at_epoch_seconds": 1785028900,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 191 Stepping 2, GenuineIntel",
+    "logical_cpus": 16,
+    "python": "3.12.13"
+  },
+  "records": 10000,
+  "randomized_mutations": 1000,
+  "concurrent_writes": 6,
+  "concurrent_query_sample": 737,
+  "soak_seconds": 0,
+  "item_errors": 0,
+  "foreground_latency_microseconds": {
+    "baseline_p99": 19006,
+    "compaction_p99": 16811,
+    "compaction_p999": 228355,
+    "regression_fraction": -0.11548984531200679,
+    "review_threshold_fraction": 0.25,
+    "measurement_noise_allowance_microseconds": 5000
+  },
+  "maintenance": {
+    "input_generations": 2,
+    "output_generations": 1,
+    "input_bytes": 10259584,
+    "output_bytes": 9202600,
+    "bytes_reclaimed": 1056984,
+    "total_bytes_reclaimed": 1056984,
+    "operations": 1,
+    "manifest_generation": 3,
+    "pending_reclamation": 0
+  },
+  "peak_rss_bytes": 23171072,
+  "data_bytes": 44855112,
+  "mapped_file_count": 15,
+  "recovery_milliseconds": 108.99999993853271
+}
