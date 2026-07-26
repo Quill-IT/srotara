@@ -145,7 +145,7 @@ impl Expression {
 }
 
 /// Current implementation milestone for diagnostics.
-pub const PHASE_STATUS: &str = "phase-4-range-ttl-pagination";
+pub const PHASE_STATUS: &str = "phase-5-correlated-query-batches";
 
 #[cfg(test)]
 mod tests {

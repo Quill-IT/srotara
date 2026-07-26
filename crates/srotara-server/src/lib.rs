@@ -96,6 +96,7 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         shutdown_tx,
         catalog,
         Arc::clone(&document_engine),
+        config.source.query.clone(),
     );
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
     let flush_engine = Arc::clone(&document_engine);

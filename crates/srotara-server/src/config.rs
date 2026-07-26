@@ -37,6 +37,9 @@ pub struct ServerConfig {
     /// Mmap-native mutable storage configuration.
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Correlated query-batch scheduler bounds.
+    #[serde(default)]
+    pub query: QueryConfig,
     /// Grace period for application-level shutdown work.
     pub shutdown_grace_ms: u64,
     /// Structured log configuration.
@@ -70,6 +73,43 @@ impl Default for StorageConfig {
             recovery_log_bytes: default_mutable_bytes(),
             primary_delta_bytes: default_mutable_bytes(),
             flush_interval_ms: default_flush_interval_ms(),
+        }
+    }
+}
+
+/// Bounded query-batch scheduler configuration.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryConfig {
+    /// Maximum items admitted by one batch.
+    #[serde(default = "default_max_batch_queries")]
+    pub max_batch_queries: usize,
+    /// Maximum concurrent items within one batch.
+    #[serde(default = "default_max_batch_parallelism")]
+    pub max_batch_parallelism: usize,
+    /// Maximum concurrent batch items across the process.
+    #[serde(default = "default_global_batch_parallelism")]
+    pub global_batch_parallelism: usize,
+    /// Documents emitted in one correlated response chunk.
+    #[serde(default = "default_response_chunk_documents")]
+    pub response_chunk_documents: usize,
+    /// Bounded transport handoff channel capacity.
+    #[serde(default = "default_response_channel_capacity")]
+    pub response_channel_capacity: usize,
+    /// Per-item timeout when the item omits one.
+    #[serde(default = "default_batch_item_timeout_ms")]
+    pub default_item_timeout_ms: u64,
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_queries: default_max_batch_queries(),
+            max_batch_parallelism: default_max_batch_parallelism(),
+            global_batch_parallelism: default_global_batch_parallelism(),
+            response_chunk_documents: default_response_chunk_documents(),
+            response_channel_capacity: default_response_channel_capacity(),
+            default_item_timeout_ms: default_batch_item_timeout_ms(),
         }
     }
 }
@@ -249,6 +289,50 @@ impl ServerConfig {
             1,
             60_000,
         )?;
+        validate_range(
+            "query.max_batch_queries",
+            self.query.max_batch_queries as u64,
+            1,
+            1_024,
+        )?;
+        validate_range(
+            "query.max_batch_parallelism",
+            self.query.max_batch_parallelism as u64,
+            1,
+            256,
+        )?;
+        validate_range(
+            "query.global_batch_parallelism",
+            self.query.global_batch_parallelism as u64,
+            1,
+            1_024,
+        )?;
+        validate_range(
+            "query.response_chunk_documents",
+            self.query.response_chunk_documents as u64,
+            1,
+            10_000,
+        )?;
+        validate_range(
+            "query.response_channel_capacity",
+            self.query.response_channel_capacity as u64,
+            1,
+            1_024,
+        )?;
+        validate_range(
+            "query.default_item_timeout_ms",
+            self.query.default_item_timeout_ms,
+            1,
+            300_000,
+        )?;
+        if self.query.max_batch_parallelism > self.query.global_batch_parallelism {
+            return Err(ConfigError::OutOfRange {
+                field: "query.max_batch_parallelism",
+                minimum: 1,
+                maximum: self.query.global_batch_parallelism as u64,
+                actual: self.query.max_batch_parallelism as u64,
+            });
+        }
         validate_range("shutdown_grace_ms", self.shutdown_grace_ms, 1, 300_000)?;
 
         if self.node_id.is_empty()
@@ -305,6 +389,30 @@ const fn default_flush_interval_ms() -> u64 {
     50
 }
 
+const fn default_max_batch_queries() -> usize {
+    256
+}
+
+const fn default_max_batch_parallelism() -> usize {
+    16
+}
+
+const fn default_global_batch_parallelism() -> usize {
+    64
+}
+
+const fn default_response_chunk_documents() -> usize {
+    256
+}
+
+const fn default_response_channel_capacity() -> usize {
+    32
+}
+
+const fn default_batch_item_timeout_ms() -> u64 {
+    30_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +432,7 @@ mod tests {
                 tls: TlsConfig { enabled: false },
             },
             storage: StorageConfig::default(),
+            query: QueryConfig::default(),
             shutdown_grace_ms: 5_000,
             log: LogConfig {
                 filter: "info".to_owned(),

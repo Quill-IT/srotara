@@ -33,9 +33,9 @@ source.
 - Windows x64 and Linux x64 package workflows
 
 Equality query execution begins in Phase 3. Phase 4 adds typed range/residual predicates, TTL
-cleanup, deterministic document-ID ordering, and integrity-bound stateless cursors. The engine
-does not introduce a heap-wide canonical
-key map.
+cleanup, deterministic document-ID ordering, and integrity-bound stateless cursors. Phase 5 adds
+bounded, completion-ordered correlated query batches over gRPC server streaming. The engine does
+not introduce a heap-wide canonical key map.
 
 ## Build
 
