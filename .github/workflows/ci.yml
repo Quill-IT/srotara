@@ -1,4 +1,4 @@
-name: Phase 4 CI
+name: Phase 5 CI
 
 on:
   pull_request:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phase4-ci-${{ github.ref }}
+  group: phase5-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -76,7 +76,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase4-validation-${{ github.sha }}
+          name: phase5-validation-${{ github.sha }}
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
@@ -139,7 +139,7 @@ jobs:
       - name: Download SBOM from validated commit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: phase4-validation-${{ github.sha }}
+          name: phase5-validation-${{ github.sha }}
           path: artifacts/validation
 
       - name: Place SBOM in package input
@@ -225,6 +225,20 @@ jobs:
             --server-query-stride 100 `
             --output artifacts/phase4-query-load.json
 
+      - name: Phase 5 correlated parallel query-batch load gate
+        shell: pwsh
+        run: |
+          foreach ($size in 1, 2, 8, 32, 128) {
+            python clients/python/batch_query_load.py `
+              --server "${{ matrix.executable }}" `
+              --records 10000 `
+              --batches 20 `
+              --queries-per-batch $size `
+              --compare-independent-every 10 `
+              --output "artifacts/phase5-query-batch-load-$size.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Upload installable package and test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -238,6 +252,7 @@ jobs:
             artifacts/phase1-catalog-baseline.json
             artifacts/phase2-document-load.json
             artifacts/phase4-query-load.json
+            artifacts/phase5-query-batch-load-*.json
             artifacts/integration-test-output.txt
             artifacts/test-diagnostics
           if-no-files-found: warn

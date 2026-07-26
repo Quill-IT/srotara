@@ -1,0 +1,24 @@
+{
+  "benchmark": "srotara-phase5-correlated-query-batch-v1",
+  "generated_at_epoch_seconds": 1785023764,
+  "system": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "machine": "AMD64",
+    "logical_cpus": 16,
+    "python": "3.12.13"
+  },
+  "records": 10000,
+  "batches": 100,
+  "queries_per_batch": 16,
+  "queries": 1600,
+  "queries_per_second": 4651.162790143616,
+  "batch_latency_microseconds": {
+    "p50": 2763,
+    "p95": 3754,
+    "p99": 5274,
+    "p999": 5274
+  },
+  "rss_bytes_after": 84361216,
+  "item_errors": 0,
+  "query_errors": 0
+}

@@ -14,6 +14,13 @@ storage:
   recovery_log_bytes: 268435456
   primary_delta_bytes: 268435456
   flush_interval_ms: 50
+query:
+  max_batch_queries: 256
+  max_batch_parallelism: 16
+  global_batch_parallelism: 64
+  response_chunk_documents: 256
+  response_channel_capacity: 32
+  default_item_timeout_ms: 30000
 shutdown_grace_ms: 5000
 log:
   filter: info

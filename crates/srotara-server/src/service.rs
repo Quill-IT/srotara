@@ -1,7 +1,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -9,6 +10,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use prost::Message;
 use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
 use srotara_api::v1 as api;
 use srotara_api::v1::collection_service_server::CollectionService;
 use srotara_api::v1::document_service_server::DocumentService;
@@ -19,12 +21,18 @@ use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_engine::{
     Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput, PrimaryKey,
+    QueryResult,
 };
 use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use tracing::info;
 use uuid::Uuid;
+
+use crate::config::QueryConfig;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -36,6 +44,12 @@ pub struct ServiceState {
     shutdown: watch::Sender<bool>,
     catalog: Arc<Catalog>,
     document_engine: Arc<DocumentEngine>,
+    query_config: QueryConfig,
+    batch_permits: Arc<Semaphore>,
+    query_batches_total: Arc<AtomicU64>,
+    batch_queries_total: Arc<AtomicU64>,
+    batch_query_failures_total: Arc<AtomicU64>,
+    batch_queries_in_flight: Arc<AtomicU64>,
 }
 
 impl ServiceState {
@@ -45,13 +59,21 @@ impl ServiceState {
         shutdown: watch::Sender<bool>,
         catalog: Arc<Catalog>,
         document_engine: Arc<DocumentEngine>,
+        query_config: QueryConfig,
     ) -> Self {
+        let global_batch_parallelism = query_config.global_batch_parallelism;
         Self {
             node_id: Arc::from(node_id),
             ready: Arc::new(AtomicBool::new(false)),
             shutdown,
             catalog,
             document_engine,
+            query_config,
+            batch_permits: Arc::new(Semaphore::new(global_batch_parallelism)),
+            query_batches_total: Arc::new(AtomicU64::new(0)),
+            batch_queries_total: Arc::new(AtomicU64::new(0)),
+            batch_query_failures_total: Arc::new(AtomicU64::new(0)),
+            batch_queries_in_flight: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -163,6 +185,8 @@ impl LifecycleService for ServiceState {
                     "query-range-residual-v1".to_owned(),
                     "query-pagination-v1".to_owned(),
                     "ttl-cleanup-v1".to_owned(),
+                    "query-correlated-batch-v1".to_owned(),
+                    "query-streaming-backpressure-v1".to_owned(),
                 ],
                 request_id: request_id.clone(),
                 durability_mode: "CACHE_ASYNC".to_owned(),
@@ -444,6 +468,10 @@ impl CollectionService for ServiceState {
                 durability_mode: status.durability_mode.to_owned(),
                 request_id: request_id.clone(),
                 active_manifest_file_bytes: status.active_manifest_file_bytes,
+                query_batches_total: self.query_batches_total.load(Ordering::Relaxed),
+                batch_queries_total: self.batch_queries_total.load(Ordering::Relaxed),
+                batch_query_failures_total: self.batch_query_failures_total.load(Ordering::Relaxed),
+                batch_queries_in_flight: self.batch_queries_in_flight.load(Ordering::Relaxed),
             },
             &request_id,
         ))
@@ -733,23 +761,16 @@ impl DocumentService for ServiceState {
 
 #[tonic::async_trait]
 impl QueryService for ServiceState {
+    type ExecuteQueryBatchStream =
+        Pin<Box<dyn Stream<Item = Result<api::QueryBatchResponse, Status>> + Send + 'static>>;
+
     #[allow(deprecated)]
     async fn execute_query(
         &self,
         request: Request<api::ExecuteQueryRequest>,
     ) -> Result<Response<api::QueryResponse>, Status> {
         let request_id = self.request_id(&request);
-        let request = request.into_inner();
-        if !request.query.is_empty() {
-            return Err(typed_status(
-                Code::InvalidArgument,
-                api::ErrorCode::InvalidArgument,
-                "legacy opaque query bytes are unsupported",
-                request_id,
-                false,
-            ));
-        }
-        let expression = query_expression(request.expression).map_err(|reason| {
+        let prepared = prepare_query(request.into_inner()).map_err(|reason| {
             typed_status(
                 Code::InvalidArgument,
                 api::ErrorCode::InvalidArgument,
@@ -758,48 +779,468 @@ impl QueryService for ServiceState {
                 false,
             )
         })?;
-        let limit = if request.limit == 0 {
+        let include_explain = prepared.include_explain;
+        let result = self
+            .engine_call(&request_id, move |engine| {
+                execute_prepared_query(engine, prepared)
+            })
+            .await?;
+        Ok(self.response(
+            query_response(result, include_explain, &request_id),
+            &request_id,
+        ))
+    }
+
+    #[allow(deprecated)]
+    async fn execute_query_batch(
+        &self,
+        request: Request<api::ExecuteQueryBatchRequest>,
+    ) -> Result<Response<Self::ExecuteQueryBatchStream>, Status> {
+        let request_id = self.request_id(&request);
+        let request = request.into_inner();
+        validate_batch_request(&request, &self.query_config, &request_id)?;
+        let parallelism = if request.max_parallelism == 0 {
+            self.query_config.max_batch_parallelism
+        } else {
+            usize::try_from(request.max_parallelism).unwrap_or(usize::MAX)
+        };
+        self.query_batches_total.fetch_add(1, Ordering::Relaxed);
+        self.batch_queries_total.fetch_add(
+            u64::try_from(request.queries.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let (sender, receiver) = mpsc::channel::<Result<api::QueryBatchResponse, Status>>(
+            self.query_config.response_channel_capacity,
+        );
+        let scheduler = BatchScheduler {
+            batch_id: request.batch_id,
+            request_id: request_id.clone(),
+            pending: request.queries.into(),
+            parallelism,
+            chunk_documents: self.query_config.response_chunk_documents,
+            default_timeout_ms: self.query_config.default_item_timeout_ms,
+            engine: Arc::clone(&self.document_engine),
+            global_permits: Arc::clone(&self.batch_permits),
+            failures: Arc::clone(&self.batch_query_failures_total),
+            in_flight: Arc::clone(&self.batch_queries_in_flight),
+            sender,
+        };
+        tokio::spawn(scheduler.run());
+        Ok(self.response(
+            Box::pin(ReceiverStream::new(receiver)) as Self::ExecuteQueryBatchStream,
+            &request_id,
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct PreparedQuery {
+    collection: String,
+    expression: Expression,
+    projection: Vec<String>,
+    limit: usize,
+    include_explain: bool,
+    cursor: Option<String>,
+}
+
+#[allow(deprecated)]
+fn prepare_query(request: api::ExecuteQueryRequest) -> Result<PreparedQuery, &'static str> {
+    if !request.query.is_empty() {
+        return Err("legacy opaque query bytes are unsupported");
+    }
+    Ok(PreparedQuery {
+        collection: request.collection,
+        expression: query_expression(request.expression)?,
+        projection: request.fields,
+        limit: if request.limit == 0 {
             100
         } else {
             usize::try_from(request.limit).unwrap_or(usize::MAX)
-        };
-        let collection = request.collection;
-        let projection = request.fields;
-        let include_explain = request.explain;
-        let cursor = (!request.cursor.is_empty()).then_some(request.cursor);
-        let result = self
-            .engine_call(&request_id, move |engine| {
-                engine.query_page(
-                    &collection,
-                    &expression,
-                    &projection,
-                    limit,
-                    cursor.as_deref(),
-                )
-            })
-            .await?;
-        let explain = include_explain.then_some(api::QueryExplain {
-            candidate_documents: result.explain.candidate_documents,
-            validated_documents: result.explain.validated_documents,
-            returned_documents: result.explain.returned_documents,
-            immutable_posting_lookups: result.explain.immutable_posting_lookups,
-            mutable_records_scanned: result.explain.mutable_records_scanned,
-            mapped_index_bytes: result.explain.mapped_index_bytes,
-            plan: result.explain.plan,
-        });
-        Ok(self.response(
-            api::QueryResponse {
-                documents: result
-                    .documents
-                    .into_iter()
-                    .map(|document| document.json)
-                    .collect(),
+        },
+        include_explain: request.explain,
+        cursor: (!request.cursor.is_empty()).then_some(request.cursor),
+    })
+}
+
+fn execute_prepared_query(
+    engine: &DocumentEngine,
+    query: PreparedQuery,
+) -> Result<QueryResult, EngineError> {
+    engine.query_page(
+        &query.collection,
+        &query.expression,
+        &query.projection,
+        query.limit,
+        query.cursor.as_deref(),
+    )
+}
+
+fn query_response(
+    result: QueryResult,
+    include_explain: bool,
+    request_id: &str,
+) -> api::QueryResponse {
+    api::QueryResponse {
+        documents: result
+            .documents
+            .into_iter()
+            .map(|document| document.json)
+            .collect(),
+        explain: include_explain.then(|| api_query_explain(result.explain)),
+        request_id: request_id.to_owned(),
+        next_cursor: result.next_cursor.unwrap_or_default(),
+    }
+}
+
+fn api_query_explain(explain: srotara_engine::QueryExplain) -> api::QueryExplain {
+    api::QueryExplain {
+        candidate_documents: explain.candidate_documents,
+        validated_documents: explain.validated_documents,
+        returned_documents: explain.returned_documents,
+        immutable_posting_lookups: explain.immutable_posting_lookups,
+        mutable_records_scanned: explain.mutable_records_scanned,
+        mapped_index_bytes: explain.mapped_index_bytes,
+        plan: explain.plan,
+    }
+}
+
+fn validate_batch_request(
+    request: &api::ExecuteQueryBatchRequest,
+    config: &QueryConfig,
+    request_id: &str,
+) -> Result<(), Status> {
+    if !valid_correlation_id(&request.batch_id)
+        || request.queries.is_empty()
+        || request.queries.len() > config.max_batch_queries
+        || usize::try_from(request.max_parallelism).unwrap_or(usize::MAX)
+            > config.max_batch_parallelism
+    {
+        return Err(typed_status(
+            Code::InvalidArgument,
+            api::ErrorCode::InvalidBatch,
+            "query batch identity, size, or parallelism is invalid",
+            request_id.to_owned(),
+            false,
+        ));
+    }
+    let mut query_ids = HashSet::new();
+    let mut deduplication_keys = HashSet::new();
+    for item in &request.queries {
+        if !valid_correlation_id(&item.query_id)
+            || !valid_correlation_id(&item.deduplication_key)
+            || !query_ids.insert(item.query_id.as_str())
+            || !deduplication_keys.insert(item.deduplication_key.as_str())
+            || item.timeout_ms > 300_000
+        {
+            return Err(typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidBatch,
+                "query IDs, deduplication keys, or timeouts are invalid",
+                request_id.to_owned(),
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BatchScheduler {
+    batch_id: String,
+    request_id: String,
+    pending: VecDeque<api::QueryBatchItem>,
+    parallelism: usize,
+    chunk_documents: usize,
+    default_timeout_ms: u64,
+    engine: Arc<DocumentEngine>,
+    global_permits: Arc<Semaphore>,
+    failures: Arc<AtomicU64>,
+    in_flight: Arc<AtomicU64>,
+    sender: mpsc::Sender<Result<api::QueryBatchResponse, Status>>,
+}
+
+impl BatchScheduler {
+    async fn run(mut self) {
+        let mut tasks = JoinSet::new();
+        loop {
+            while tasks.len() < self.parallelism {
+                let Some(item) = self.pending.pop_front() else {
+                    break;
+                };
+                let engine = Arc::clone(&self.engine);
+                let global_permits = Arc::clone(&self.global_permits);
+                let in_flight = Arc::clone(&self.in_flight);
+                let sender = self.sender.clone();
+                let batch_id = self.batch_id.clone();
+                let request_id = self.request_id.clone();
+                let chunk_documents = self.chunk_documents;
+                let default_timeout_ms = self.default_timeout_ms;
+                tasks.spawn(async move {
+                    let result =
+                        run_batch_item(engine, global_permits, in_flight, item, default_timeout_ms)
+                            .await;
+                    let failed = result.result.is_err();
+                    let delivered =
+                        send_batch_result(&sender, &batch_id, &request_id, chunk_documents, result)
+                            .await
+                            .is_ok();
+                    (failed, delivered)
+                });
+            }
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            let (failed, delivered) = match joined {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = self
+                        .sender
+                        .send(Err(typed_status(
+                            Code::Internal,
+                            api::ErrorCode::Internal,
+                            "query batch worker failed",
+                            self.request_id.clone(),
+                            true,
+                        )))
+                        .await;
+                    tasks.abort_all();
+                    break;
+                }
+            };
+            if failed {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+            }
+            if !delivered {
+                tasks.abort_all();
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BatchItemResult {
+    query_id: String,
+    deduplication_key: String,
+    fingerprint: Vec<u8>,
+    include_explain: bool,
+    result: Result<QueryResult, api::ErrorDetail>,
+}
+
+async fn run_batch_item(
+    engine: Arc<DocumentEngine>,
+    permits: Arc<Semaphore>,
+    in_flight: Arc<AtomicU64>,
+    item: api::QueryBatchItem,
+    default_timeout_ms: u64,
+) -> BatchItemResult {
+    let fingerprint = Sha256::digest(
+        item.query
+            .as_ref()
+            .map_or_else(Vec::new, Message::encode_to_vec),
+    )
+    .to_vec();
+    let query_id = item.query_id;
+    let deduplication_key = item.deduplication_key;
+    let timeout_ms = if item.timeout_ms == 0 {
+        default_timeout_ms
+    } else {
+        item.timeout_ms
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let Some(request) = item.query else {
+        return invalid_batch_item(
+            query_id,
+            deduplication_key,
+            fingerprint,
+            "query request is required",
+        );
+    };
+    let prepared = match prepare_query(request) {
+        Ok(query) => query,
+        Err(reason) => {
+            return invalid_batch_item(query_id, deduplication_key, fingerprint, reason);
+        }
+    };
+    let include_explain = prepared.include_explain;
+    let permit = match timeout_at(deadline, permits.acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return internal_batch_item(query_id, deduplication_key, fingerprint);
+        }
+        Err(_) => {
+            return timeout_batch_item(query_id, deduplication_key, fingerprint);
+        }
+    };
+    in_flight.fetch_add(1, Ordering::Relaxed);
+    let in_flight_guard = InFlightGuard(in_flight);
+    let operation = tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight_guard;
+        let _permit = permit;
+        execute_prepared_query(&engine, prepared)
+    });
+    let result = match timeout_at(deadline, operation).await {
+        Ok(Ok(result)) => result.map_err(|error| engine_error_detail(error, &query_id)),
+        Ok(Err(_)) => Err(api_error_detail(
+            api::ErrorCode::Internal,
+            "query worker failed",
+            &query_id,
+            true,
+        )),
+        Err(_) => Err(api_error_detail(
+            api::ErrorCode::DeadlineExceeded,
+            "query item deadline exceeded",
+            &query_id,
+            true,
+        )),
+    };
+    BatchItemResult {
+        query_id,
+        deduplication_key,
+        fingerprint,
+        include_explain,
+        result,
+    }
+}
+
+#[derive(Debug)]
+struct InFlightGuard(Arc<AtomicU64>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn invalid_batch_item(
+    query_id: String,
+    deduplication_key: String,
+    fingerprint: Vec<u8>,
+    reason: &'static str,
+) -> BatchItemResult {
+    BatchItemResult {
+        result: Err(api_error_detail(
+            api::ErrorCode::InvalidArgument,
+            reason,
+            &query_id,
+            false,
+        )),
+        query_id,
+        deduplication_key,
+        fingerprint,
+        include_explain: false,
+    }
+}
+
+fn timeout_batch_item(
+    query_id: String,
+    deduplication_key: String,
+    fingerprint: Vec<u8>,
+) -> BatchItemResult {
+    BatchItemResult {
+        result: Err(api_error_detail(
+            api::ErrorCode::DeadlineExceeded,
+            "query item deadline exceeded",
+            &query_id,
+            true,
+        )),
+        query_id,
+        deduplication_key,
+        fingerprint,
+        include_explain: false,
+    }
+}
+
+fn internal_batch_item(
+    query_id: String,
+    deduplication_key: String,
+    fingerprint: Vec<u8>,
+) -> BatchItemResult {
+    BatchItemResult {
+        result: Err(api_error_detail(
+            api::ErrorCode::Internal,
+            "query scheduler is unavailable",
+            &query_id,
+            true,
+        )),
+        query_id,
+        deduplication_key,
+        fingerprint,
+        include_explain: false,
+    }
+}
+
+async fn send_batch_result(
+    sender: &mpsc::Sender<Result<api::QueryBatchResponse, Status>>,
+    batch_id: &str,
+    request_id: &str,
+    chunk_documents: usize,
+    item: BatchItemResult,
+) -> Result<(), ()> {
+    let BatchItemResult {
+        query_id,
+        deduplication_key,
+        fingerprint,
+        include_explain,
+        result,
+    } = item;
+    match result {
+        Err(error) => sender
+            .send(Ok(api::QueryBatchResponse {
+                batch_id: batch_id.to_owned(),
+                query_id,
+                chunk_sequence: 0,
+                response: None,
+                error: Some(error),
+                completed: true,
+                deduplication_key,
+                query_fingerprint: fingerprint,
+                request_id: request_id.to_owned(),
+            }))
+            .await
+            .map_err(|_| ()),
+        Ok(result) => {
+            let QueryResult {
+                documents,
                 explain,
-                request_id: request_id.clone(),
-                next_cursor: result.next_cursor.unwrap_or_default(),
-            },
-            &request_id,
-        ))
+                next_cursor,
+            } = result;
+            let mut documents = documents
+                .into_iter()
+                .map(|document| document.json)
+                .collect::<VecDeque<_>>();
+            let total_chunks = documents.len().max(1).div_ceil(chunk_documents);
+            for sequence in 0..total_chunks {
+                let take = chunk_documents.min(documents.len());
+                let chunk = documents.drain(..take).collect();
+                let completed = sequence + 1 == total_chunks;
+                sender
+                    .send(Ok(api::QueryBatchResponse {
+                        batch_id: batch_id.to_owned(),
+                        query_id: query_id.clone(),
+                        chunk_sequence: u32::try_from(sequence).unwrap_or(u32::MAX),
+                        response: Some(api::QueryResponse {
+                            documents: chunk,
+                            explain: (completed && include_explain)
+                                .then(|| api_query_explain(explain.clone())),
+                            request_id: request_id.to_owned(),
+                            next_cursor: completed
+                                .then(|| next_cursor.clone())
+                                .flatten()
+                                .unwrap_or_default(),
+                        }),
+                        error: None,
+                        completed,
+                        deduplication_key: deduplication_key.clone(),
+                        query_fingerprint: fingerprint.clone(),
+                        request_id: request_id.to_owned(),
+                    }))
+                    .await
+                    .map_err(|_| ())?;
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        }
     }
 }
 

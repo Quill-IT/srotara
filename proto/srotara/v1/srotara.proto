@@ -31,6 +31,7 @@ service DocumentService {
 // Reserved for Phase 3+ query execution.
 service QueryService {
   rpc ExecuteQuery(ExecuteQueryRequest) returns (QueryResponse);
+  rpc ExecuteQueryBatch(ExecuteQueryBatchRequest) returns (stream QueryBatchResponse);
 }
 
 message GetServerInfoRequest {}
@@ -91,6 +92,7 @@ enum ErrorCode {
   ERROR_CODE_DISK_FULL = 20;
   ERROR_CODE_FLUSH_FAILED = 21;
   ERROR_CODE_CURSOR_INVALID = 22;
+  ERROR_CODE_DEADLINE_EXCEEDED = 23;
 }
 
 message ErrorDetail {
@@ -274,6 +276,10 @@ message StorageStatus {
   string durability_mode = 6;
   string request_id = 7;
   uint64 active_manifest_file_bytes = 8;
+  uint64 query_batches_total = 9;
+  uint64 batch_queries_total = 10;
+  uint64 batch_query_failures_total = 11;
+  uint64 batch_queries_in_flight = 12;
 }
 
 enum NullValue {
@@ -458,6 +464,31 @@ message QueryResponse {
   QueryExplain explain = 2;
   string request_id = 3;
   string next_cursor = 4;
+}
+
+message ExecuteQueryBatchRequest {
+  string batch_id = 1;
+  repeated QueryBatchItem queries = 2;
+  uint32 max_parallelism = 3;
+}
+
+message QueryBatchItem {
+  string query_id = 1;
+  ExecuteQueryRequest query = 2;
+  uint64 timeout_ms = 3;
+  string deduplication_key = 4;
+}
+
+message QueryBatchResponse {
+  string batch_id = 1;
+  string query_id = 2;
+  uint32 chunk_sequence = 3;
+  QueryResponse response = 4;
+  ErrorDetail error = 5;
+  bool completed = 6;
+  string deduplication_key = 7;
+  bytes query_fingerprint = 8;
+  string request_id = 9;
 }
 
 message QueryExpression {
