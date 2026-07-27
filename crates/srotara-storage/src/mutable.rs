@@ -8,7 +8,7 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::{
     COMMON_HEADER_LEN, FILE_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, FileKind, StorageError,
-    validate_common_header,
+    partition_id_from_path, validate_common_header,
 };
 
 /// Owned bounded mutable mapping.
@@ -51,7 +51,7 @@ impl MutableMappedFile {
                 .to_le_bytes(),
         );
         map[16..32].copy_from_slice(&collection_id);
-        map[32..36].copy_from_slice(&0_u32.to_le_bytes());
+        map[32..36].copy_from_slice(&partition_id_from_path(path).unwrap_or(0).to_le_bytes());
         map[36..40].copy_from_slice(&schema_version.to_le_bytes());
         map[40..48].copy_from_slice(&creation_sequence.to_le_bytes());
         map[48..56].copy_from_slice(
@@ -87,6 +87,11 @@ impl MutableMappedFile {
         }
         if header.collection_id != expected_collection {
             return Err(StorageError::WrongCollection);
+        }
+        if let Some(partition_id) = partition_id_from_path(path)
+            && header.partition_id != partition_id
+        {
+            return Err(StorageError::WrongPartition);
         }
         Ok(Self {
             path: path.to_path_buf(),

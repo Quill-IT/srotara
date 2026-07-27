@@ -4,6 +4,8 @@ members = [
     "crates/srotara-api",
     "crates/srotara-benchmarks",
     "crates/srotara-catalog",
+    "crates/srotara-cluster",
+    "crates/srotara-client",
     "crates/srotara-engine",
     "crates/srotara-functions",
     "crates/srotara-index",
@@ -26,6 +28,8 @@ authors = ["Quill IT"]
 [workspace.dependencies]
 srotara-api = { path = "crates/srotara-api", version = "=0.1.0-alpha.1" }
 srotara-catalog = { path = "crates/srotara-catalog", version = "=0.1.0-alpha.1" }
+srotara-cluster = { path = "crates/srotara-cluster", version = "=0.1.0-alpha.1" }
+srotara-client = { path = "crates/srotara-client", version = "=0.1.0-alpha.1" }
 srotara-engine = { path = "crates/srotara-engine", version = "=0.1.0-alpha.1" }
 srotara-functions = { path = "crates/srotara-functions", version = "=0.1.0-alpha.1" }
 srotara-index = { path = "crates/srotara-index", version = "=0.1.0-alpha.1" }
@@ -42,6 +46,7 @@ crc32c = "0.6.8"
 fs2 = "0.4.3"
 futures-util = "0.3.31"
 hdrhistogram = "7.5.4"
+hmac = "0.12.1"
 http = "1.3.1"
 http-body-util = "0.1.3"
 hyper = { version = "1.6.0", features = ["client", "http2"] }

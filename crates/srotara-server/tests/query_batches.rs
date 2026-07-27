@@ -98,6 +98,9 @@ fn item(
             explain: true,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         }),
         timeout_ms,
         deduplication_key: deduplication_key.to_owned(),
@@ -276,6 +279,9 @@ async fn correlated_batch_streams_completion_order_chunks_errors_and_metrics() {
             explain: true,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("unary")
@@ -466,6 +472,9 @@ async fn batch_admission_deadlines_disconnect_and_unary_fairness_are_bounded() {
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("unary remains fair")

@@ -206,6 +206,8 @@ pub struct FileImageSpec<'a> {
     pub kind: FileKind,
     /// Collection UUID bytes, or zero for global files.
     pub collection_id: [u8; 16],
+    /// Virtual partition identity; zero for global and single-server files.
+    pub partition_id: u32,
     /// Collection schema version.
     pub schema_version: u32,
     /// Immutable creation sequence or generation.
@@ -277,6 +279,9 @@ pub enum StorageError {
     /// Collection identity does not match the caller's boundary.
     #[error("mapped file collection identity mismatch")]
     WrongCollection,
+    /// File partition identity disagrees with its partition directory.
+    #[error("mapped file belongs to the wrong partition")]
+    WrongPartition,
     /// Checked offset/length arithmetic failed.
     #[error("mapped file offset or length is invalid")]
     InvalidRange,
@@ -314,6 +319,11 @@ impl MappedFile {
             && header.collection_id != collection_id
         {
             return Err(StorageError::WrongCollection);
+        }
+        if let Some(partition_id) = partition_id_from_path(path)
+            && header.partition_id != partition_id
+        {
+            return Err(StorageError::WrongPartition);
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -384,7 +394,7 @@ pub fn build_file_image(spec: FileImageSpec<'_>) -> Result<Vec<u8>, StorageError
         u16::try_from(COMMON_HEADER_LEN).map_err(|_| StorageError::InvalidRange)?,
     )?;
     bytes[16..32].copy_from_slice(&spec.collection_id);
-    put_u32(&mut bytes, 32, 0)?;
+    put_u32(&mut bytes, 32, spec.partition_id)?;
     put_u32(&mut bytes, 36, spec.schema_version)?;
     put_u64(&mut bytes, 40, spec.creation_sequence)?;
     put_u64(&mut bytes, 48, file_length_u64)?;
@@ -407,6 +417,17 @@ pub fn build_file_image(spec: FileImageSpec<'_>) -> Result<Vec<u8>, StorageError
         .ok_or(StorageError::InvalidRange)?;
     bytes[payload_start..payload_end].copy_from_slice(spec.payload);
     Ok(bytes)
+}
+
+/// Extracts the conventional `partitions/<u32>` identity from a storage path.
+#[must_use]
+pub fn partition_id_from_path(path: &Path) -> Option<u32> {
+    let components = path.components().collect::<Vec<_>>();
+    components.windows(2).find_map(|pair| {
+        (pair[0].as_os_str() == "partitions")
+            .then(|| pair[1].as_os_str().to_str()?.parse::<u32>().ok())
+            .flatten()
+    })
 }
 
 /// Publishes immutable bytes via a restrictive temporary file, flush, and same-directory rename.
@@ -670,6 +691,7 @@ mod tests {
         build_file_image(FileImageSpec {
             kind: FileKind::Catalog,
             collection_id: [0; 16],
+            partition_id: 0,
             schema_version: 0,
             creation_sequence: 7,
             required_flags: 0,
@@ -694,6 +716,63 @@ mod tests {
             mapped.first_block(1).expect("validated block").payload,
             b"catalog-payload"
         );
+    }
+
+    #[test]
+    fn partition_directory_binds_mutable_and_immutable_headers() {
+        let temporary = tempdir().expect("temporary directory");
+        let partition = temporary.path().join("partitions").join("37");
+        std::fs::create_dir_all(&partition).expect("partition directory");
+        let mutable_path = partition.join("active.srt");
+        let mutable = MutableMappedFile::create(
+            &mutable_path,
+            FileKind::MutableDelta,
+            [3; 16],
+            1,
+            1,
+            COMMON_HEADER_LEN + 64,
+        )
+        .expect("partitioned mutable file");
+        assert_eq!(
+            validate_common_header(mutable.read(0, mutable.len()).expect("mapped bytes"))
+                .expect("valid header")
+                .partition_id,
+            37,
+        );
+
+        let immutable_path = partition.join("immutable.srt");
+        let image = build_file_image(FileImageSpec {
+            kind: FileKind::Record,
+            collection_id: [3; 16],
+            partition_id: 37,
+            schema_version: 1,
+            creation_sequence: 1,
+            required_flags: 0,
+            block_kind: 1,
+            block_flags: 0,
+            payload: b"partitioned",
+        })
+        .expect("partition image");
+        publish_atomic(&immutable_path, &image).expect("publish partition image");
+        assert_eq!(
+            MappedFile::open(&immutable_path, FileKind::Record, Some([3; 16]))
+                .expect("open matching partition")
+                .header()
+                .partition_id,
+            37,
+        );
+        let wrong_path = temporary
+            .path()
+            .join("partitions")
+            .join("38")
+            .join("wrong.srt");
+        std::fs::create_dir_all(wrong_path.parent().expect("wrong parent"))
+            .expect("wrong partition directory");
+        std::fs::copy(&immutable_path, &wrong_path).expect("copy wrong partition file");
+        assert!(matches!(
+            MappedFile::open(&wrong_path, FileKind::Record, Some([3; 16])),
+            Err(StorageError::WrongPartition)
+        ));
     }
 
     #[test]
@@ -773,6 +852,7 @@ mod tests {
         let mut padding = build_file_image(FileImageSpec {
             kind: FileKind::Catalog,
             collection_id: [0; 16],
+            partition_id: 0,
             schema_version: 0,
             creation_sequence: 8,
             required_flags: 0,

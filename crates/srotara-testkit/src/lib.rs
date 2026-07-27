@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use srotara_api::v1::HealthRequest;
 use srotara_api::v1::lifecycle_service_client::LifecycleServiceClient;
 use srotara_catalog::CollectionDefinition;
+use srotara_cluster::Topology;
 use tempfile::TempDir;
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -56,6 +57,23 @@ pub struct TestServerOptions {
     pub collections: Vec<CollectionDefinition>,
     /// Explicit child environment, used by crash-injection tests.
     pub environment: BTreeMap<String, String>,
+    /// Optional complete static Phase 9 topology.
+    pub cluster: Option<TestClusterConfig>,
+}
+
+/// Cluster settings serialized into a real child-process configuration.
+#[derive(Clone, Debug, Serialize)]
+pub struct TestClusterConfig {
+    /// Complete ownership snapshot.
+    pub topology: Topology,
+    /// Test-only cursor signing key.
+    pub cursor_signing_key_sha256: String,
+    /// Per-coordinator fan-out bound.
+    pub query_parallelism: usize,
+    /// Transient retry bound.
+    pub query_retries: usize,
+    /// Per-partition deadline.
+    pub partition_timeout_ms: u64,
 }
 
 impl Default for TestServerOptions {
@@ -78,6 +96,7 @@ impl Default for TestServerOptions {
             node_id: format!("test-node-{}", Uuid::new_v4()),
             collections: Vec::new(),
             environment: BTreeMap::new(),
+            cluster: None,
         }
     }
 }
@@ -94,6 +113,8 @@ struct TestConfig<'a> {
     log: LogConfig<'a>,
     ready_file: &'a Path,
     collections: &'a [CollectionDefinition],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<&'a TestClusterConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -448,6 +469,7 @@ pub fn write_config(
         },
         ready_file: ready_path,
         collections: &options.collections,
+        cluster: options.cluster.as_ref(),
     };
     fs::write(config_path, serde_yaml::to_string(&config)?)?;
     Ok(())

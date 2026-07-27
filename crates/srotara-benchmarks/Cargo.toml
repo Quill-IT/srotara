@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 srotara-api.workspace = true
 srotara-catalog.workspace = true
+srotara-cluster.workspace = true
 srotara-functions.workspace = true
 srotara-storage.workspace = true
 clap.workspace = true
@@ -49,3 +50,7 @@ path = "src/bin/primary_layout_bench.rs"
 [[bin]]
 name = "wasm-predicate-load"
 path = "src/bin/wasm_predicate_load.rs"
+
+[[bin]]
+name = "distributed-reduce-load"
+path = "src/bin/distributed_reduce_load.rs"

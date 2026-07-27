@@ -8,19 +8,22 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate};
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt, stream};
 use prost::Message;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use srotara_api::v1 as api;
+use srotara_api::v1::cluster_query_service_server::ClusterQueryService;
 use srotara_api::v1::collection_service_server::CollectionService;
 use srotara_api::v1::document_service_server::DocumentService;
 use srotara_api::v1::function_service_server::FunctionService;
 use srotara_api::v1::lifecycle_service_server::LifecycleService;
 use srotara_api::v1::query_service_server::QueryService;
+use srotara_api::v1::topology_service_server::TopologyService;
 use srotara_api::{API_VERSION, STORAGE_FORMAT_VERSION};
 use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
+use srotara_cluster::{Key as ClusterKey, PartitionRow, Topology, decode_cursor, reduce_page};
 use srotara_engine::{
     CompactionReport, Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput,
     PrimaryKey, QueryResult, RowPredicate,
@@ -31,18 +34,23 @@ use srotara_functions::{
 };
 use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
 use srotara_storage::{RecordCardinality, RecordValueType, RecordView};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::AsciiMetadataValue;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Response, Status};
 use tracing::info;
 use uuid::Uuid;
 
-use crate::config::{QueryConfig, Role};
+use crate::config::{ClusterConfig, QueryConfig, Role};
 use crate::security::{authorize, authorize_admin_plane};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const REDIRECT_ENDPOINT_HEADER: &str = "x-srotara-redirect-endpoint";
+const PARTITION_ID_HEADER: &str = "x-srotara-partition-id";
+const TOPOLOGY_EPOCH_HEADER: &str = "x-srotara-topology-epoch";
 
 /// Shared state for lifecycle and engine public services.
 #[derive(Clone, Debug)]
@@ -52,6 +60,7 @@ pub struct ServiceState {
     shutdown: watch::Sender<bool>,
     catalog: Arc<Catalog>,
     document_engine: Arc<DocumentEngine>,
+    partition_engines: Arc<HashMap<u32, Arc<DocumentEngine>>>,
     function_registry: Arc<FunctionRegistry>,
     query_config: QueryConfig,
     batch_permits: Arc<Semaphore>,
@@ -63,26 +72,56 @@ pub struct ServiceState {
     maintenance_operations: Arc<Mutex<HashMap<String, api::StorageMaintenanceOperation>>>,
     max_bulk_items: usize,
     max_bulk_bytes: usize,
+    cluster: Option<Arc<ClusterRuntime>>,
+}
+
+#[derive(Debug)]
+struct ClusterRuntime {
+    topology: Arc<Topology>,
+    cursor_key: Vec<u8>,
+    query_parallelism: usize,
+    query_retries: usize,
+    partition_timeout: Duration,
+    channels: AsyncMutex<HashMap<String, Channel>>,
+    partition_permits: Arc<Semaphore>,
+    client_tls: Option<ClientTlsConfig>,
 }
 
 impl ServiceState {
     /// Creates one node-local service state after catalog recovery.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         node_id: String,
         shutdown: watch::Sender<bool>,
         catalog: Arc<Catalog>,
         document_engine: Arc<DocumentEngine>,
+        partition_engines: HashMap<u32, Arc<DocumentEngine>>,
         function_registry: Arc<FunctionRegistry>,
         query_config: QueryConfig,
+        cluster_config: Option<ClusterConfig>,
+        cluster_client_tls: Option<ClientTlsConfig>,
         bulk_limits: (usize, usize),
     ) -> Self {
         let global_batch_parallelism = query_config.global_batch_parallelism;
+        let cluster = cluster_config.map(|config| {
+            Arc::new(ClusterRuntime {
+                topology: Arc::new(config.topology),
+                cursor_key: decode_hex(&config.cursor_signing_key_sha256).unwrap_or_default(),
+                query_parallelism: config.query_parallelism,
+                query_retries: config.query_retries,
+                partition_timeout: Duration::from_millis(config.partition_timeout_ms),
+                channels: AsyncMutex::new(HashMap::new()),
+                partition_permits: Arc::new(Semaphore::new(config.query_parallelism)),
+                client_tls: cluster_client_tls,
+            })
+        });
         Self {
             node_id: Arc::from(node_id),
             ready: Arc::new(AtomicBool::new(false)),
             shutdown,
             catalog,
             document_engine,
+            partition_engines: Arc::new(partition_engines),
             function_registry,
             query_config,
             batch_permits: Arc::new(Semaphore::new(global_batch_parallelism)),
@@ -94,6 +133,7 @@ impl ServiceState {
             maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
             max_bulk_items: bulk_limits.0,
             max_bulk_bytes: bulk_limits.1,
+            cluster,
         }
     }
 
@@ -169,6 +209,124 @@ impl ServiceState {
         result.map_err(|error| engine_status(error, request_id))
     }
 
+    async fn partition_engine_call<T, F>(
+        &self,
+        partition_id: u32,
+        request_id: &str,
+        operation: F,
+    ) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&DocumentEngine) -> Result<T, EngineError> + Send + 'static,
+    {
+        let engine = self
+            .partition_engines
+            .get(&partition_id)
+            .cloned()
+            .ok_or_else(|| {
+                typed_status(
+                    Code::FailedPrecondition,
+                    api::ErrorCode::TopologyChanged,
+                    "partition is not hosted by this node",
+                    request_id.to_owned(),
+                    true,
+                )
+            })?;
+        let result = tokio::task::spawn_blocking(move || operation(&engine))
+            .await
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "partition worker failed",
+                    request_id.to_owned(),
+                    false,
+                )
+            })?;
+        result.map_err(|error| engine_status(error, request_id))
+    }
+
+    fn engine_for_key(
+        &self,
+        key: &PrimaryKey,
+        request_id: &str,
+    ) -> Result<Arc<DocumentEngine>, Status> {
+        let Some(cluster) = &self.cluster else {
+            return Ok(Arc::clone(&self.document_engine));
+        };
+        let routing_key = match key {
+            PrimaryKey::String(value) => ClusterKey::String(value),
+            PrimaryKey::Int64(value) => ClusterKey::Int64(*value),
+            PrimaryKey::Bytes(value) => ClusterKey::Bytes(value),
+        };
+        let partition_id = cluster
+            .topology
+            .partition_for_key(routing_key)
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "cluster routing failed",
+                    request_id.to_owned(),
+                    false,
+                )
+            })?;
+        let owner = cluster.topology.owner(partition_id).map_err(|_| {
+            typed_status(
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "partition owner is unavailable",
+                request_id.to_owned(),
+                false,
+            )
+        })?;
+        if owner.id.as_str() != self.node_id.as_ref() {
+            return Err(redirect_status(
+                partition_id,
+                cluster.topology.epoch,
+                &owner.client_endpoint,
+                request_id,
+            ));
+        }
+        self.partition_engines
+            .get(&partition_id)
+            .cloned()
+            .ok_or_else(|| {
+                typed_status(
+                    Code::FailedPrecondition,
+                    api::ErrorCode::TopologyChanged,
+                    "local partition is unavailable",
+                    request_id.to_owned(),
+                    true,
+                )
+            })
+    }
+
+    async fn keyed_engine_call<T, F>(
+        &self,
+        key: &PrimaryKey,
+        request_id: &str,
+        operation: F,
+    ) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&DocumentEngine) -> Result<T, EngineError> + Send + 'static,
+    {
+        let engine = self.engine_for_key(key, request_id)?;
+        let result = tokio::task::spawn_blocking(move || operation(&engine))
+            .await
+            .map_err(|_| {
+                typed_status(
+                    Code::Internal,
+                    api::ErrorCode::Internal,
+                    "document worker failed",
+                    request_id.to_owned(),
+                    false,
+                )
+            })?;
+        result.map_err(|error| engine_status(error, request_id))
+    }
+
     async fn function_call<T, F>(&self, request_id: &str, operation: F) -> Result<T, Status>
     where
         T: Send + 'static,
@@ -187,6 +345,475 @@ impl ServiceState {
                 )
             })?;
         result.map_err(|error| function_status(error, request_id))
+    }
+
+    fn topology_snapshot(&self, request_id: String) -> Result<api::TopologySnapshot, Status> {
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::FailedPrecondition,
+                "cluster mode is not configured",
+                request_id.clone(),
+                false,
+            )
+        })?;
+        Ok(api_topology(&cluster.topology, request_id))
+    }
+
+    async fn execute_distributed_query(
+        &self,
+        mut query: api::ExecuteQueryRequest,
+        request_id: &str,
+        authorization: Option<AsciiMetadataValue>,
+    ) -> Result<api::QueryResponse, Status> {
+        let cluster = Arc::clone(self.cluster.as_ref().ok_or_else(|| {
+            typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::FailedPrecondition,
+                "cluster mode is not configured",
+                request_id.to_owned(),
+                false,
+            )
+        })?);
+        let consistency = api::ConsistencyLevel::try_from(query.consistency)
+            .unwrap_or(api::ConsistencyLevel::Unspecified);
+        let consistency = match consistency {
+            api::ConsistencyLevel::Unspecified | api::ConsistencyLevel::Primary => {
+                api::ConsistencyLevel::Primary
+            }
+            api::ConsistencyLevel::ReadYourWrites => api::ConsistencyLevel::ReadYourWrites,
+            api::ConsistencyLevel::AvailabilityStale => {
+                return Err(typed_status(
+                    Code::FailedPrecondition,
+                    api::ErrorCode::ConsistencyUnavailable,
+                    "stale-replica consistency requires replication",
+                    request_id.to_owned(),
+                    false,
+                ));
+            }
+        };
+        if query.topology_epoch != 0 && query.topology_epoch != cluster.topology.epoch {
+            return Err(typed_status(
+                Code::Aborted,
+                api::ErrorCode::TopologyChanged,
+                "topology epoch changed",
+                request_id.to_owned(),
+                true,
+            ));
+        }
+        let partial_policy = api::PartialResultPolicy::try_from(query.partial_result_policy)
+            .unwrap_or(api::PartialResultPolicy::Unspecified);
+        let allow_partial = partial_policy == api::PartialResultPolicy::AllowPartial;
+        let prepared = prepare_query(query.clone()).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.to_owned(),
+                false,
+            )
+        })?;
+        let cursor = if prepared.cursor.is_some() {
+            Some(
+                decode_cursor(
+                    prepared.cursor.as_deref().unwrap_or_default(),
+                    cluster.topology.cluster_id,
+                    cluster.topology.epoch,
+                    &cluster.cursor_key,
+                )
+                .map_err(|_| {
+                    typed_status(
+                        Code::InvalidArgument,
+                        api::ErrorCode::CursorInvalid,
+                        "distributed cursor is invalid or stale",
+                        request_id.to_owned(),
+                        false,
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        query.cursor.clear();
+        query.limit = u32::try_from(prepared.limit.saturating_add(1)).unwrap_or(u32::MAX);
+        query.topology_epoch = cluster.topology.epoch;
+        query.consistency = consistency as i32;
+
+        let mut partitions = pruned_partition(
+            &cluster.topology,
+            &self.catalog,
+            &prepared.collection,
+            query.expression.as_ref(),
+            request_id,
+        )?
+        .map_or_else(
+            || (0..cluster.topology.partition_count).collect(),
+            |partition_id| vec![partition_id],
+        );
+        if let Some(position) = cursor {
+            partitions.retain(|partition_id| *partition_id >= position.partition_id);
+        }
+        let parallelism = cluster.query_parallelism;
+        let query_template = query;
+        let results = stream::iter(partitions.iter().copied())
+            .map(|partition_id| {
+                let state = self.clone();
+                let query = query_template.clone();
+                let authorization = authorization.clone();
+                async move {
+                    let after_document_id = cursor
+                        .filter(|position| position.partition_id == partition_id)
+                        .map_or(0, |position| position.document_id);
+                    let result = state
+                        .execute_partition_map(
+                            partition_id,
+                            after_document_id,
+                            query,
+                            request_id,
+                            authorization,
+                        )
+                        .await;
+                    (partition_id, result)
+                }
+            })
+            .buffer_unordered(parallelism)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut pages = Vec::new();
+        let mut errors = Vec::new();
+        let mut completed = Vec::new();
+        let mut aggregate = api::QueryExplain::default();
+        let mut received_bytes = 0_u64;
+        for (partition_id, result) in results {
+            match result {
+                Ok(response) => {
+                    completed.push(partition_id);
+                    if let Some(explain) = response.explain {
+                        add_explain(&mut aggregate, &explain);
+                    }
+                    let mut page = Vec::with_capacity(response.documents.len());
+                    for document in response.documents {
+                        received_bytes = received_bytes.saturating_add(
+                            u64::try_from(document.document_json.len()).unwrap_or(u64::MAX),
+                        );
+                        page.push(PartitionRow {
+                            partition_id: document.partition_id,
+                            document_id: document.document_id,
+                            value: document.document_json,
+                        });
+                    }
+                    pages.push(page);
+                }
+                Err(status) => errors.push(api::PartitionError {
+                    partition_id,
+                    code: status_error_code(&status) as i32,
+                    reason: safe_partition_reason(&status),
+                    retryable: matches!(status.code(), Code::Unavailable | Code::Aborted),
+                }),
+            }
+        }
+        if !errors.is_empty() && !allow_partial {
+            return Err(typed_status(
+                Code::Unavailable,
+                api::ErrorCode::PartitionUnavailable,
+                "one or more query partitions are unavailable",
+                request_id.to_owned(),
+                true,
+            ));
+        }
+        let reduced = reduce_page(
+            cluster.topology.cluster_id,
+            cluster.topology.epoch,
+            pages,
+            prepared.limit,
+            cursor,
+            &cluster.cursor_key,
+        )
+        .map_err(|_| {
+            typed_status(
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "distributed result reduction failed",
+                request_id.to_owned(),
+                false,
+            )
+        })?;
+        let missing_partitions = errors
+            .iter()
+            .map(|error| error.partition_id)
+            .collect::<Vec<_>>();
+        let rows_buffered = u64::try_from(reduced.rows.len()).unwrap_or(u64::MAX);
+        aggregate.returned_documents = rows_buffered;
+        aggregate.partitions_planned = u32::try_from(partitions.len()).unwrap_or(u32::MAX);
+        aggregate.partitions_completed = u32::try_from(completed.len()).unwrap_or(u32::MAX);
+        aggregate.coordinator_rows_buffered = rows_buffered;
+        aggregate.coordinator_bytes_received = received_bytes;
+        Ok(api::QueryResponse {
+            documents: reduced.rows.into_iter().map(|row| row.value).collect(),
+            explain: prepared.include_explain.then_some(aggregate),
+            request_id: request_id.to_owned(),
+            next_cursor: reduced.next_cursor.unwrap_or_default(),
+            distributed: Some(api::DistributedQueryMetadata {
+                complete: errors.is_empty(),
+                topology_epoch: cluster.topology.epoch,
+                consistency: consistency as i32,
+                queried_partitions: partitions,
+                missing_partitions,
+                partition_errors: errors,
+                retry_count: u32::try_from(cluster.query_retries).unwrap_or(u32::MAX),
+            }),
+        })
+    }
+
+    async fn execute_partition_map(
+        &self,
+        partition_id: u32,
+        after_document_id: u64,
+        query: api::ExecuteQueryRequest,
+        request_id: &str,
+        _authorization: Option<AsciiMetadataValue>,
+    ) -> Result<api::PartitionQueryResponse, Status> {
+        let cluster = self
+            .cluster
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("cluster disabled"))?;
+        let _permit = timeout(
+            cluster.partition_timeout,
+            Arc::clone(&cluster.partition_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| Status::resource_exhausted("partition admission timed out"))?
+        .map_err(|_| Status::unavailable("partition admission closed"))?;
+        let owner = cluster
+            .topology
+            .owner(partition_id)
+            .map_err(|_| Status::invalid_argument("partition does not exist"))?;
+        let payload = api::ExecutePartitionQueryRequest {
+            partition_id,
+            topology_epoch: cluster.topology.epoch,
+            query: Some(query),
+            after_document_id,
+        };
+        if owner.id.as_str() == self.node_id.as_ref() {
+            return self.execute_local_partition_map(payload, request_id).await;
+        }
+        let channel = self.cluster_channel(&owner.internode_endpoint).await?;
+        let mut attempts = 0_usize;
+        loop {
+            let mut request = Request::new(payload.clone());
+            if let Ok(value) = request_id.parse() {
+                request.metadata_mut().insert(REQUEST_ID_HEADER, value);
+            }
+            let mut client =
+                api::cluster_query_service_client::ClusterQueryServiceClient::new(channel.clone());
+            let result = timeout(
+                cluster.partition_timeout,
+                client.execute_partition_query(request),
+            )
+            .await;
+            match result {
+                Ok(Ok(response)) => return Ok(response.into_inner()),
+                Ok(Err(status))
+                    if attempts < cluster.query_retries && status.code() == Code::Unavailable =>
+                {
+                    attempts = attempts.saturating_add(1);
+                }
+                Ok(Err(status)) => return Err(status),
+                Err(_) if attempts < cluster.query_retries => {
+                    attempts = attempts.saturating_add(1);
+                }
+                Err(_) => return Err(Status::deadline_exceeded("partition query timed out")),
+            }
+        }
+    }
+
+    async fn execute_local_partition_map(
+        &self,
+        input: api::ExecutePartitionQueryRequest,
+        request_id: &str,
+    ) -> Result<api::PartitionQueryResponse, Status> {
+        let partition_id = input.partition_id;
+        let epoch = input.topology_epoch;
+        let after_document_id = input.after_document_id;
+        let query = input
+            .query
+            .ok_or_else(|| Status::invalid_argument("partition query missing"))?;
+        let prepared = prepare_query(query).map_err(Status::invalid_argument)?;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let _guard = CancellationGuard(Arc::clone(&cancellation));
+        let registry = Arc::clone(&self.function_registry);
+        let catalog = Arc::clone(&self.catalog);
+        let result = self
+            .partition_engine_call(partition_id, request_id, move |engine| {
+                execute_prepared_query_after(
+                    engine,
+                    &registry,
+                    &catalog,
+                    prepared,
+                    cancellation,
+                    after_document_id,
+                )
+            })
+            .await?;
+        let has_more = result.next_cursor.is_some();
+        Ok(api::PartitionQueryResponse {
+            partition_id,
+            topology_epoch: epoch,
+            documents: result
+                .documents
+                .into_iter()
+                .map(|document| api::PartitionDocument {
+                    partition_id,
+                    document_id: document.metadata.document_id,
+                    document_json: document.json,
+                })
+                .collect(),
+            explain: Some(api_query_explain(result.explain)),
+            has_more,
+            request_id: request_id.to_owned(),
+        })
+    }
+
+    async fn cluster_channel(&self, endpoint: &str) -> Result<Channel, Status> {
+        let cluster = self
+            .cluster
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("cluster disabled"))?;
+        if let Some(channel) = cluster.channels.lock().await.get(endpoint).cloned() {
+            return Ok(channel);
+        }
+        let mut channel_endpoint = Endpoint::from_shared(endpoint.to_owned())
+            .map_err(|_| Status::failed_precondition("invalid internode endpoint"))?
+            .connect_timeout(cluster.partition_timeout)
+            .timeout(cluster.partition_timeout);
+        if endpoint.starts_with("https://") {
+            channel_endpoint = channel_endpoint
+                .tls_config(cluster.client_tls.clone().ok_or_else(|| {
+                    Status::failed_precondition("internode TLS identity is unavailable")
+                })?)
+                .map_err(|_| Status::failed_precondition("internode TLS configuration failed"))?;
+        }
+        let channel = channel_endpoint
+            .connect()
+            .await
+            .map_err(|_| Status::unavailable("partition owner is unavailable"))?;
+        cluster
+            .channels
+            .lock()
+            .await
+            .insert(endpoint.to_owned(), channel.clone());
+        Ok(channel)
+    }
+}
+
+#[tonic::async_trait]
+impl TopologyService for ServiceState {
+    type WatchTopologyStream =
+        Pin<Box<dyn Stream<Item = Result<api::TopologySnapshot, Status>> + Send + 'static>>;
+
+    async fn get_topology(
+        &self,
+        request: Request<api::GetTopologyRequest>,
+    ) -> Result<Response<api::TopologySnapshot>, Status> {
+        authorize(&request, Role::Reader, "topology.get")?;
+        let request_id = self.request_id(&request);
+        let expected = request.get_ref().expected_cluster_id.as_str();
+        let snapshot = self.topology_snapshot(request_id.clone())?;
+        if !expected.is_empty() && expected != snapshot.cluster_id {
+            return Err(typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::TopologyChanged,
+                "seed belongs to a different cluster",
+                request_id,
+                false,
+            ));
+        }
+        Ok(self.response(snapshot, &request_id))
+    }
+
+    async fn watch_topology(
+        &self,
+        request: Request<api::WatchTopologyRequest>,
+    ) -> Result<Response<Self::WatchTopologyStream>, Status> {
+        authorize(&request, Role::Reader, "topology.watch")?;
+        let request_id = self.request_id(&request);
+        let expected = request.get_ref().expected_cluster_id.as_str();
+        let after_epoch = request.get_ref().after_epoch;
+        let snapshot = self.topology_snapshot(request_id.clone())?;
+        if !expected.is_empty() && expected != snapshot.cluster_id {
+            return Err(typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::TopologyChanged,
+                "seed belongs to a different cluster",
+                request_id,
+                false,
+            ));
+        }
+        let stream = async_stream::stream! {
+            if snapshot.epoch > after_epoch {
+                yield Ok(snapshot);
+            }
+            std::future::pending::<()>().await;
+        };
+        Ok(self.response(Box::pin(stream), &request_id))
+    }
+}
+
+#[tonic::async_trait]
+impl ClusterQueryService for ServiceState {
+    async fn execute_partition_query(
+        &self,
+        request: Request<api::ExecutePartitionQueryRequest>,
+    ) -> Result<Response<api::PartitionQueryResponse>, Status> {
+        authorize(&request, Role::Admin, "cluster.query_partition")?;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::FailedPrecondition,
+                "cluster mode is not configured",
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let _permit = timeout(
+            cluster.partition_timeout,
+            Arc::clone(&cluster.partition_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| Status::resource_exhausted("partition admission timed out"))?
+        .map_err(|_| Status::unavailable("partition admission closed"))?;
+        if input.topology_epoch != cluster.topology.epoch {
+            return Err(typed_status(
+                Code::Aborted,
+                api::ErrorCode::TopologyChanged,
+                "topology epoch changed",
+                request_id,
+                true,
+            ));
+        }
+        let owner = cluster.topology.owner(input.partition_id).map_err(|_| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "partition does not exist",
+                request_id.clone(),
+                false,
+            )
+        })?;
+        if owner.id.as_str() != self.node_id.as_ref() {
+            return Err(typed_status(
+                Code::FailedPrecondition,
+                api::ErrorCode::TopologyChanged,
+                "partition is owned by another node",
+                request_id,
+                true,
+            ));
+        }
+        let response = self.execute_local_partition_map(input, &request_id).await?;
+        Ok(self.response(response, &request_id))
     }
 }
 
@@ -852,11 +1479,29 @@ impl DocumentService for ServiceState {
                 false,
             )
         })?;
-        let stored = self
-            .engine_call(&request_id, move |engine| {
+        let routing_key = if self.cluster.is_some() {
+            let routing_collection = collection.clone();
+            let routing_document = document.clone();
+            Some(
+                self.engine_call(&request_id, move |engine| {
+                    engine.primary_key_from_json(&routing_collection, &routing_document)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        let stored = if let Some(routing_key) = routing_key {
+            self.keyed_engine_call(&routing_key, &request_id, move |engine| {
                 engine.put_json(&collection, &document, expiration)
             })
-            .await?;
+            .await?
+        } else {
+            self.engine_call(&request_id, move |engine| {
+                engine.put_json(&collection, &document, expiration)
+            })
+            .await?
+        };
         info!(
             request_id,
             collection = stored.collection,
@@ -1009,8 +1654,9 @@ impl DocumentService for ServiceState {
             )
         })?;
         let fields = input.fields;
+        let routing_key = key.clone();
         let document = self
-            .engine_call(&request_id, move |engine| {
+            .keyed_engine_call(&routing_key, &request_id, move |engine| {
                 engine.get(&collection, &key, &fields)
             })
             .await?;
@@ -1106,8 +1752,11 @@ impl DocumentService for ServiceState {
                 false,
             )
         })?;
+        let routing_key = key.clone();
         let result = self
-            .engine_call(&request_id, move |engine| engine.delete(&collection, &key))
+            .keyed_engine_call(&routing_key, &request_id, move |engine| {
+                engine.delete(&collection, &key)
+            })
             .await?;
         Ok(self.response(
             api::DeleteDocumentResponse {
@@ -1132,7 +1781,15 @@ impl QueryService for ServiceState {
     ) -> Result<Response<api::QueryResponse>, Status> {
         authorize(&request, Role::Reader, "query.execute")?;
         let request_id = self.request_id(&request);
-        let prepared = prepare_query(request.into_inner()).map_err(|reason| {
+        let authorization = request.metadata().get("authorization").cloned();
+        let input = request.into_inner();
+        if self.cluster.is_some() {
+            let response = self
+                .execute_distributed_query(input, &request_id, authorization)
+                .await?;
+            return Ok(self.response(response, &request_id));
+        }
+        let prepared = prepare_query(input).map_err(|reason| {
             typed_status(
                 Code::InvalidArgument,
                 api::ErrorCode::InvalidArgument,
@@ -1164,6 +1821,7 @@ impl QueryService for ServiceState {
     ) -> Result<Response<Self::ExecuteQueryBatchStream>, Status> {
         authorize(&request, Role::Reader, "query.execute_batch")?;
         let request_id = self.request_id(&request);
+        let authorization = request.metadata().get("authorization").cloned();
         let request = request.into_inner();
         validate_batch_request(&request, &self.query_config, &request_id)?;
         let parallelism = if request.max_parallelism == 0 {
@@ -1179,6 +1837,115 @@ impl QueryService for ServiceState {
         let (sender, receiver) = mpsc::channel::<Result<api::QueryBatchResponse, Status>>(
             self.query_config.response_channel_capacity,
         );
+        if self.cluster.is_some() {
+            let state = self.clone();
+            let batch_id = request.batch_id;
+            let items = request.queries;
+            let output_request_id = request_id.clone();
+            let chunk_documents = self.query_config.response_chunk_documents;
+            let default_timeout_ms = self.query_config.default_item_timeout_ms;
+            tokio::spawn(async move {
+                stream::iter(items)
+                    .for_each_concurrent(parallelism, |item| {
+                        let state = state.clone();
+                        let sender = sender.clone();
+                        let batch_id = batch_id.clone();
+                        let request_id = output_request_id.clone();
+                        let authorization = authorization.clone();
+                        async move {
+                            let fingerprint = Sha256::digest(
+                                item.query
+                                    .as_ref()
+                                    .map_or_else(Vec::new, Message::encode_to_vec),
+                            )
+                            .to_vec();
+                            let timeout_ms = if item.timeout_ms == 0 {
+                                default_timeout_ms
+                            } else {
+                                item.timeout_ms
+                            };
+                            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                            let permit = timeout_at(
+                                deadline,
+                                Arc::clone(&state.batch_permits).acquire_owned(),
+                            )
+                            .await;
+                            let result = match (permit, item.query) {
+                                (Ok(Ok(permit)), Some(query)) => {
+                                    state
+                                        .batch_queries_in_flight
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    let guard =
+                                        InFlightGuard(Arc::clone(&state.batch_queries_in_flight));
+                                    let result = timeout_at(
+                                        deadline,
+                                        state.execute_distributed_query(
+                                            query,
+                                            &item.query_id,
+                                            authorization,
+                                        ),
+                                    )
+                                    .await;
+                                    drop(permit);
+                                    drop(guard);
+                                    match result {
+                                        Ok(result) => result,
+                                        Err(_) => Err(typed_status(
+                                            Code::DeadlineExceeded,
+                                            api::ErrorCode::DeadlineExceeded,
+                                            "query item deadline exceeded",
+                                            item.query_id.clone(),
+                                            true,
+                                        )),
+                                    }
+                                }
+                                (Ok(Ok(_)), None) => Err(typed_status(
+                                    Code::InvalidArgument,
+                                    api::ErrorCode::InvalidArgument,
+                                    "query request is required",
+                                    item.query_id.clone(),
+                                    false,
+                                )),
+                                (Ok(Err(_)), _) => Err(typed_status(
+                                    Code::Internal,
+                                    api::ErrorCode::Internal,
+                                    "query scheduler is unavailable",
+                                    item.query_id.clone(),
+                                    true,
+                                )),
+                                (Err(_), _) => Err(typed_status(
+                                    Code::DeadlineExceeded,
+                                    api::ErrorCode::DeadlineExceeded,
+                                    "query item deadline exceeded",
+                                    item.query_id.clone(),
+                                    true,
+                                )),
+                            };
+                            if result.is_err() {
+                                state
+                                    .batch_query_failures_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = send_distributed_batch_result(
+                                &sender,
+                                &batch_id,
+                                &request_id,
+                                chunk_documents,
+                                item.query_id,
+                                item.deduplication_key,
+                                fingerprint,
+                                result,
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+            });
+            return Ok(self.response(
+                Box::pin(ReceiverStream::new(receiver)) as Self::ExecuteQueryBatchStream,
+                &request_id,
+            ));
+        }
         let scheduler = BatchScheduler {
             batch_id: request.batch_id,
             request_id: request_id.clone(),
@@ -1240,6 +2007,17 @@ fn execute_prepared_query(
     query: PreparedQuery,
     cancellation: Arc<AtomicBool>,
 ) -> Result<QueryResult, EngineError> {
+    execute_prepared_query_after(engine, registry, catalog, query, cancellation, 0)
+}
+
+fn execute_prepared_query_after(
+    engine: &DocumentEngine,
+    registry: &FunctionRegistry,
+    catalog: &Catalog,
+    query: PreparedQuery,
+    cancellation: Arc<AtomicBool>,
+    after_document_id: u64,
+) -> Result<QueryResult, EngineError> {
     let predicate = query
         .custom_predicate
         .map(|invocation| {
@@ -1252,7 +2030,16 @@ fn execute_prepared_query(
             )
         })
         .transpose()?;
-    if let Some(predicate) = predicate.as_ref() {
+    if after_document_id != 0 {
+        engine.query_page_after_document_id(
+            &query.collection,
+            &query.expression,
+            &query.projection,
+            query.limit,
+            after_document_id,
+            predicate.as_ref().map(|value| value as &dyn RowPredicate),
+        )
+    } else if let Some(predicate) = predicate.as_ref() {
         engine.query_page_with_predicate(
             &query.collection,
             &query.expression,
@@ -1750,7 +2537,170 @@ fn query_response(
         explain: include_explain.then(|| api_query_explain(result.explain)),
         request_id: request_id.to_owned(),
         next_cursor: result.next_cursor.unwrap_or_default(),
+        distributed: None,
     }
+}
+
+fn api_topology(topology: &Topology, request_id: String) -> api::TopologySnapshot {
+    api::TopologySnapshot {
+        cluster_id: topology.cluster_id.to_string(),
+        epoch: topology.epoch,
+        hash_algorithm: topology.hash_algorithm.clone(),
+        partition_count: topology.partition_count,
+        nodes: topology
+            .nodes
+            .iter()
+            .map(|node| api::ClusterNode {
+                node_id: node.id.clone(),
+                client_endpoint: node.client_endpoint.clone(),
+                internode_endpoint: node.internode_endpoint.clone(),
+            })
+            .collect(),
+        owners: topology
+            .owners
+            .iter()
+            .map(|owner| api::PartitionOwnership {
+                partition_id: owner.partition_id,
+                primary_node_id: owner.node_id.clone(),
+            })
+            .collect(),
+        request_id,
+    }
+}
+
+fn pruned_partition(
+    topology: &Topology,
+    catalog: &Catalog,
+    collection: &str,
+    expression: Option<&api::QueryExpression>,
+    request_id: &str,
+) -> Result<Option<u32>, Status> {
+    let descriptor = catalog
+        .get(collection)
+        .map_err(|error| catalog_status(error, request_id))?;
+    let key_field = descriptor
+        .schema
+        .fields
+        .iter()
+        .find(|field| field.key)
+        .ok_or_else(|| {
+            typed_status(
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "collection primary key is unavailable",
+                request_id.to_owned(),
+                false,
+            )
+        })?;
+    let value = mandatory_key_equality(expression, &key_field.name);
+    let Some(kind) = value.and_then(|value| value.kind.as_ref()) else {
+        return Ok(None);
+    };
+    let partition = match kind {
+        api::field_value::Kind::StringValue(value) => {
+            topology.partition_for_key(ClusterKey::String(value))
+        }
+        api::field_value::Kind::Int64Value(value) => {
+            topology.partition_for_key(ClusterKey::Int64(*value))
+        }
+        api::field_value::Kind::BytesValue(value) => {
+            topology.partition_for_key(ClusterKey::Bytes(value))
+        }
+        _ => return Ok(None),
+    }
+    .map_err(|_| {
+        typed_status(
+            Code::Internal,
+            api::ErrorCode::Internal,
+            "cluster routing failed",
+            request_id.to_owned(),
+            false,
+        )
+    })?;
+    Ok(Some(partition))
+}
+
+fn mandatory_key_equality<'a>(
+    expression: Option<&'a api::QueryExpression>,
+    key_field: &str,
+) -> Option<&'a api::FieldValue> {
+    match expression?.node.as_ref()? {
+        api::query_expression::Node::Equals(equals) if equals.field == key_field => {
+            equals.value.as_ref()
+        }
+        api::query_expression::Node::And(and) => and
+            .children
+            .iter()
+            .find_map(|child| mandatory_key_equality(Some(child), key_field)),
+        _ => None,
+    }
+}
+
+fn add_explain(target: &mut api::QueryExplain, source: &api::QueryExplain) {
+    target.candidate_documents = target
+        .candidate_documents
+        .saturating_add(source.candidate_documents);
+    target.validated_documents = target
+        .validated_documents
+        .saturating_add(source.validated_documents);
+    target.immutable_posting_lookups = target
+        .immutable_posting_lookups
+        .saturating_add(source.immutable_posting_lookups);
+    target.mutable_records_scanned = target
+        .mutable_records_scanned
+        .saturating_add(source.mutable_records_scanned);
+    target.mapped_index_bytes = target
+        .mapped_index_bytes
+        .saturating_add(source.mapped_index_bytes);
+    target.custom_predicate_candidates = target
+        .custom_predicate_candidates
+        .saturating_add(source.custom_predicate_candidates);
+    target.custom_predicate_matches = target
+        .custom_predicate_matches
+        .saturating_add(source.custom_predicate_matches);
+    if target.plan.is_empty() {
+        target.plan = format!(
+            "distributed-map({}) -> identity-dedup -> global-limit",
+            source.plan
+        );
+    }
+}
+
+fn status_error_code(status: &Status) -> api::ErrorCode {
+    match status.code() {
+        Code::Aborted | Code::FailedPrecondition => api::ErrorCode::TopologyChanged,
+        Code::DeadlineExceeded | Code::Unavailable => api::ErrorCode::PartitionUnavailable,
+        Code::ResourceExhausted => api::ErrorCode::ResourceExhausted,
+        Code::InvalidArgument => api::ErrorCode::InvalidArgument,
+        _ => api::ErrorCode::Internal,
+    }
+}
+
+fn safe_partition_reason(status: &Status) -> String {
+    match status.code() {
+        Code::Aborted | Code::FailedPrecondition => "partition topology changed",
+        Code::DeadlineExceeded => "partition deadline exceeded",
+        Code::Unavailable => "partition owner unavailable",
+        Code::ResourceExhausted => "partition resource limit exceeded",
+        Code::InvalidArgument => "partition query rejected",
+        _ => "partition query failed",
+    }
+    .to_owned()
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect()
 }
 
 fn api_query_explain(explain: srotara_engine::QueryExplain) -> api::QueryExplain {
@@ -1764,6 +2714,10 @@ fn api_query_explain(explain: srotara_engine::QueryExplain) -> api::QueryExplain
         plan: explain.plan,
         custom_predicate_candidates: explain.custom_predicate_candidates,
         custom_predicate_matches: explain.custom_predicate_matches,
+        partitions_planned: 1,
+        partitions_completed: 1,
+        coordinator_rows_buffered: 0,
+        coordinator_bytes_received: 0,
     }
 }
 
@@ -2109,6 +3063,7 @@ async fn send_batch_result(
                                 .then(|| next_cursor.clone())
                                 .flatten()
                                 .unwrap_or_default(),
+                            distributed: None,
                         }),
                         error: None,
                         completed,
@@ -2123,6 +3078,85 @@ async fn send_batch_result(
             Ok(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_distributed_batch_result(
+    sender: &mpsc::Sender<Result<api::QueryBatchResponse, Status>>,
+    batch_id: &str,
+    request_id: &str,
+    chunk_documents: usize,
+    query_id: String,
+    deduplication_key: String,
+    fingerprint: Vec<u8>,
+    result: Result<api::QueryResponse, Status>,
+) -> Result<(), ()> {
+    let response = match result {
+        Err(status) => {
+            return sender
+                .send(Ok(api::QueryBatchResponse {
+                    batch_id: batch_id.to_owned(),
+                    query_id,
+                    chunk_sequence: 0,
+                    response: None,
+                    error: Some(api_error_detail(
+                        status_error_code(&status),
+                        &safe_partition_reason(&status),
+                        request_id,
+                        matches!(
+                            status.code(),
+                            Code::Unavailable | Code::Aborted | Code::DeadlineExceeded
+                        ),
+                    )),
+                    completed: true,
+                    deduplication_key,
+                    query_fingerprint: fingerprint,
+                    request_id: request_id.to_owned(),
+                }))
+                .await
+                .map_err(|_| ());
+        }
+        Ok(response) => response,
+    };
+    let api::QueryResponse {
+        documents,
+        explain,
+        next_cursor,
+        distributed,
+        ..
+    } = response;
+    let mut documents: VecDeque<_> = documents.into();
+    let total_chunks = documents.len().max(1).div_ceil(chunk_documents);
+    for sequence in 0..total_chunks {
+        let completed = sequence + 1 == total_chunks;
+        let take = chunk_documents.min(documents.len());
+        let chunk = documents.drain(..take).collect();
+        sender
+            .send(Ok(api::QueryBatchResponse {
+                batch_id: batch_id.to_owned(),
+                query_id: query_id.clone(),
+                chunk_sequence: u32::try_from(sequence).unwrap_or(u32::MAX),
+                response: Some(api::QueryResponse {
+                    documents: chunk,
+                    explain: completed.then(|| explain.clone()).flatten(),
+                    request_id: request_id.to_owned(),
+                    next_cursor: if completed {
+                        next_cursor.clone()
+                    } else {
+                        String::new()
+                    },
+                    distributed: completed.then(|| distributed.clone()).flatten(),
+                }),
+                error: None,
+                completed,
+                deduplication_key: deduplication_key.clone(),
+                query_fingerprint: fingerprint.clone(),
+                request_id: request_id.to_owned(),
+            }))
+            .await
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 fn query_expression(input: Option<api::QueryExpression>) -> Result<Expression, &'static str> {
@@ -2989,6 +4023,33 @@ fn typed_status(
         retryable,
     };
     Status::with_details(grpc_code, reason, Bytes::from(detail.encode_to_vec()))
+}
+
+fn redirect_status(
+    partition_id: u32,
+    topology_epoch: u64,
+    endpoint: &str,
+    request_id: &str,
+) -> Status {
+    let mut status = typed_status(
+        Code::FailedPrecondition,
+        api::ErrorCode::TopologyChanged,
+        "request must be retried at the current partition owner",
+        request_id.to_owned(),
+        true,
+    );
+    if let Ok(value) = endpoint.parse() {
+        status
+            .metadata_mut()
+            .insert(REDIRECT_ENDPOINT_HEADER, value);
+    }
+    if let Ok(value) = partition_id.to_string().parse() {
+        status.metadata_mut().insert(PARTITION_ID_HEADER, value);
+    }
+    if let Ok(value) = topology_epoch.to_string().parse() {
+        status.metadata_mut().insert(TOPOLOGY_EPOCH_HEADER, value);
+    }
+    status
 }
 
 fn valid_correlation_id(value: &str) -> bool {

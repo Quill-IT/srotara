@@ -130,6 +130,9 @@ async fn query_count(server: &TestServer, group: &str) -> usize {
             explain: true,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("query")
@@ -382,6 +385,9 @@ async fn corrupt_secondary_is_quarantined_while_primary_reads_and_online_rebuild
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("secondary query fails closed");

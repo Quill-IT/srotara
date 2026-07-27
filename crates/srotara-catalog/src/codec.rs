@@ -453,6 +453,7 @@ pub(crate) fn build_catalog_image(
     Ok(build_file_image(FileImageSpec {
         kind: FileKind::Catalog,
         collection_id: [0; 16],
+        partition_id: 0,
         schema_version: 0,
         creation_sequence: generation,
         required_flags: 0,
@@ -549,6 +550,7 @@ pub(crate) fn build_manifest_image(
     Ok(build_file_image(FileImageSpec {
         kind: FileKind::Manifest,
         collection_id: *descriptor.collection_id.as_bytes(),
+        partition_id: 0,
         schema_version: descriptor.schema.version,
         creation_sequence: descriptor.manifest_generation,
         required_flags: 0,

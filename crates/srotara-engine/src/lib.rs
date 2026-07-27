@@ -471,6 +471,40 @@ impl DocumentEngine {
         store.put(prepared, expiration)
     }
 
+    /// Validates a JSON document and returns its typed primary key for partition routing.
+    pub fn primary_key_from_json(
+        &self,
+        collection: &str,
+        json: &[u8],
+    ) -> Result<PrimaryKey, EngineError> {
+        if json.len() > MAX_DOCUMENT_BYTES {
+            return Err(EngineError::Schema("document exceeds maximum bytes"));
+        }
+        let store = self.collection(collection)?;
+        let prepared = prepare_json(&store.descriptor, json)?;
+        let key_field = store
+            .descriptor
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.key)
+            .ok_or(EngineError::Schema("primary key missing"))?;
+        match key_field.value_type {
+            ValueType::String => String::from_utf8(prepared.key)
+                .map(PrimaryKey::String)
+                .map_err(|_| EngineError::Schema("primary key encoding")),
+            ValueType::Int64 => prepared
+                .key
+                .as_slice()
+                .try_into()
+                .map(i64::from_le_bytes)
+                .map(PrimaryKey::Int64)
+                .map_err(|_| EngineError::Schema("primary key encoding")),
+            ValueType::Bytes => Ok(PrimaryKey::Bytes(prepared.key)),
+            _ => Err(EngineError::Schema("invalid primary key type")),
+        }
+    }
+
     /// Primary-key lookup through the mapped primary delta.
     pub fn get(
         &self,
@@ -602,7 +636,7 @@ impl DocumentEngine {
             return Err(EngineError::Schema("query limit is invalid"));
         }
         self.collection(collection)?
-            .query(expression, projection, limit, None, None)
+            .query(expression, projection, limit, None, None, None)
     }
 
     /// Executes one deterministic document-ID page after an optional bound cursor.
@@ -619,7 +653,7 @@ impl DocumentEngine {
             return Err(EngineError::Schema("query limit is invalid"));
         }
         self.collection(collection)?
-            .query(expression, projection, limit, cursor, None)
+            .query(expression, projection, limit, cursor, None, None)
     }
 
     /// Executes a page and evaluates one pinned predicate after indexed/built-in reduction.
@@ -636,8 +670,38 @@ impl DocumentEngine {
         if limit == 0 || limit > MAX_QUERY_LIMIT {
             return Err(EngineError::Schema("query limit is invalid"));
         }
-        self.collection(collection)?
-            .query(expression, projection, limit, cursor, Some(predicate))
+        self.collection(collection)?.query(
+            expression,
+            projection,
+            limit,
+            cursor,
+            None,
+            Some(predicate),
+        )
+    }
+
+    /// Executes one deterministic page after a trusted coordinator-provided document identity.
+    pub fn query_page_after_document_id(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        after_document_id: u64,
+        predicate: Option<&dyn RowPredicate>,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.collection(collection)?.query(
+            expression,
+            projection,
+            limit,
+            None,
+            Some(after_document_id),
+            predicate,
+        )
     }
 
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
@@ -1193,6 +1257,7 @@ impl CollectionStore {
         projection: &[String],
         limit: usize,
         cursor: Option<&str>,
+        trusted_after_document_id: Option<u64>,
         predicate: Option<&dyn RowPredicate>,
     ) -> Result<QueryResult, EngineError> {
         if self.secondary_quarantined.load(Ordering::Acquire) {
@@ -1213,10 +1278,12 @@ impl CollectionStore {
             projection,
             predicate_fingerprint,
         );
-        let after_document_id = cursor
-            .map(|value| decode_cursor(&self.descriptor, fingerprint, value))
-            .transpose()?
-            .unwrap_or(0);
+        let after_document_id = match (cursor, trusted_after_document_id) {
+            (Some(_), Some(_)) => return Err(EngineError::CursorInvalid),
+            (Some(value), None) => decode_cursor(&self.descriptor, fingerprint, value)?,
+            (None, Some(value)) => value,
+            (None, None) => 0,
+        };
         let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
         let now = self.now_micros();
         let visible = self.visible_sequence.load(Ordering::Acquire);
@@ -3144,19 +3211,27 @@ fn compile_expression(
                 .iter()
                 .find(|candidate| candidate.name == *field)
                 .ok_or(EngineError::Schema("query field not found"))?;
-            if schema_field.key || schema_field.index.is_none() {
+            if schema_field.key {
+                CompiledExpression::Residual {
+                    field_id: schema_field.field_id,
+                    value_type: record_type(schema_field.value_type),
+                    operator: ComparisonOperator::Eq,
+                    value: query_record_value(schema_field, value)?,
+                }
+            } else if schema_field.index.is_none() {
                 return Err(EngineError::Schema("query field is not equality indexed"));
+            } else {
+                let record_value = query_record_value(schema_field, value)?;
+                let mut terms = equality_terms(
+                    schema_field.field_id,
+                    record_type(schema_field.value_type),
+                    record_value,
+                );
+                let term = terms
+                    .pop()
+                    .ok_or(EngineError::Schema("query equality value missing"))?;
+                CompiledExpression::Equals(term)
             }
-            let record_value = query_record_value(schema_field, value)?;
-            let mut terms = equality_terms(
-                schema_field.field_id,
-                record_type(schema_field.value_type),
-                record_value,
-            );
-            let term = terms
-                .pop()
-                .ok_or(EngineError::Schema("query equality value missing"))?;
-            CompiledExpression::Equals(term)
         }
         Expression::Range {
             field,
