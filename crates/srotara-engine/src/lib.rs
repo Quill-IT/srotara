@@ -830,6 +830,7 @@ impl DocumentEngine {
     }
 
     /// Executes a predicate query and enables detailed clock-based attribution when requested.
+    #[allow(clippy::too_many_arguments)]
     pub fn query_page_with_predicate_and_timing(
         &self,
         collection: &str,
@@ -1610,6 +1611,7 @@ impl CollectionStore {
         self.get_internal_profiled(key, projection, false, trace)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
         expression: &Expression,
