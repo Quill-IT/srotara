@@ -181,6 +181,9 @@ async fn execute(
             explain: true,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("query")
@@ -405,6 +408,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("indexed NaN");
@@ -483,6 +489,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("unanchored residual");
@@ -506,6 +515,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
                 explain: false,
                 cursor: cursor.clone(),
                 custom_predicate: None,
+                consistency: 0,
+                partial_result_policy: 0,
+                topology_epoch: 0,
             })
             .await
             .expect("page")
@@ -528,6 +540,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("first page")
@@ -545,6 +560,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             explain: false,
             cursor: tampered,
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("tampered cursor");
@@ -563,6 +581,9 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             explain: false,
             cursor: first.next_cursor,
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("cross-query cursor");
@@ -703,6 +724,9 @@ async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("quarantined collection");
@@ -792,6 +816,9 @@ async fn corrupt_sealed_range_quarantines_only_affected_collection() {
             explain: false,
             cursor: String::new(),
             custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect_err("quarantined range collection");

@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let image = build_file_image(FileImageSpec {
             kind,
             collection_id: identity,
+            partition_id: 0,
             schema_version: u32::from(kind != FileKind::Catalog),
             creation_sequence: 42,
             required_flags: 0,

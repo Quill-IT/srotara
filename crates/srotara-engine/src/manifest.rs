@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use srotara_storage::{
-    FileImageSpec, FileKind, MappedFile, StorageError, build_file_image, publish_atomic, read_u32,
-    read_u64,
+    FileImageSpec, FileKind, MappedFile, StorageError, build_file_image, partition_id_from_path,
+    publish_atomic, read_u32, read_u64,
 };
 
 const MANIFEST_BLOCK_KIND: u16 = 1;
@@ -77,6 +77,7 @@ impl StorageManifest {
         let image = build_file_image(FileImageSpec {
             kind: FileKind::Manifest,
             collection_id,
+            partition_id: partition_id_from_path(directory).unwrap_or(0),
             schema_version,
             creation_sequence: generation,
             required_flags: 0,

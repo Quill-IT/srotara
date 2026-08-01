@@ -36,6 +36,17 @@ service QueryService {
   rpc ExecuteQueryBatch(ExecuteQueryBatchRequest) returns (stream QueryBatchResponse);
 }
 
+// Versioned cluster discovery. Snapshots are complete and replace, never patch, client state.
+service TopologyService {
+  rpc GetTopology(GetTopologyRequest) returns (TopologySnapshot);
+  rpc WatchTopology(WatchTopologyRequest) returns (stream TopologySnapshot);
+}
+
+// Private map-side query API. Production deployments expose it only on an mTLS listener.
+service ClusterQueryService {
+  rpc ExecutePartitionQuery(ExecutePartitionQueryRequest) returns (PartitionQueryResponse);
+}
+
 service FunctionService {
   rpc RegisterFunction(RegisterFunctionRequest) returns (FunctionResponse);
   rpc GetFunction(GetFunctionRequest) returns (FunctionResponse);
@@ -103,6 +114,10 @@ enum ErrorCode {
   ERROR_CODE_CURSOR_INVALID = 22;
   ERROR_CODE_DEADLINE_EXCEEDED = 23;
   ERROR_CODE_MAINTENANCE_OPERATION_NOT_FOUND = 24;
+  ERROR_CODE_TOPOLOGY_CHANGED = 25;
+  ERROR_CODE_PARTITION_UNAVAILABLE = 26;
+  ERROR_CODE_PARTIAL_RESULT = 27;
+  ERROR_CODE_CONSISTENCY_UNAVAILABLE = 28;
 }
 
 message ErrorDetail {
@@ -504,6 +519,22 @@ message ExecuteQueryRequest {
   bool explain = 6;
   string cursor = 7;
   CustomPredicateInvocation custom_predicate = 8;
+  ConsistencyLevel consistency = 9;
+  PartialResultPolicy partial_result_policy = 10;
+  uint64 topology_epoch = 11;
+}
+
+enum ConsistencyLevel {
+  CONSISTENCY_LEVEL_UNSPECIFIED = 0;
+  CONSISTENCY_LEVEL_PRIMARY = 1;
+  CONSISTENCY_LEVEL_READ_YOUR_WRITES = 2;
+  CONSISTENCY_LEVEL_AVAILABILITY_STALE = 3;
+}
+
+enum PartialResultPolicy {
+  PARTIAL_RESULT_POLICY_UNSPECIFIED = 0;
+  PARTIAL_RESULT_POLICY_REQUIRE_COMPLETE = 1;
+  PARTIAL_RESULT_POLICY_ALLOW_PARTIAL = 2;
 }
 
 message CustomPredicateInvocation {
@@ -522,6 +553,76 @@ message QueryResponse {
   QueryExplain explain = 2;
   string request_id = 3;
   string next_cursor = 4;
+  DistributedQueryMetadata distributed = 5;
+}
+
+message PartitionError {
+  uint32 partition_id = 1;
+  ErrorCode code = 2;
+  string reason = 3;
+  bool retryable = 4;
+}
+
+message DistributedQueryMetadata {
+  bool complete = 1;
+  uint64 topology_epoch = 2;
+  ConsistencyLevel consistency = 3;
+  repeated uint32 queried_partitions = 4;
+  repeated uint32 missing_partitions = 5;
+  repeated PartitionError partition_errors = 6;
+  uint32 retry_count = 7;
+}
+
+message GetTopologyRequest {
+  string expected_cluster_id = 1;
+}
+
+message WatchTopologyRequest {
+  string expected_cluster_id = 1;
+  uint64 after_epoch = 2;
+}
+
+message ClusterNode {
+  string node_id = 1;
+  string client_endpoint = 2;
+  string internode_endpoint = 3;
+}
+
+message PartitionOwnership {
+  uint32 partition_id = 1;
+  string primary_node_id = 2;
+}
+
+message TopologySnapshot {
+  string cluster_id = 1;
+  uint64 epoch = 2;
+  string hash_algorithm = 3;
+  uint32 partition_count = 4;
+  repeated ClusterNode nodes = 5;
+  repeated PartitionOwnership owners = 6;
+  string request_id = 7;
+}
+
+message ExecutePartitionQueryRequest {
+  uint32 partition_id = 1;
+  uint64 topology_epoch = 2;
+  ExecuteQueryRequest query = 3;
+  uint64 after_document_id = 4;
+}
+
+message PartitionDocument {
+  uint32 partition_id = 1;
+  uint64 document_id = 2;
+  bytes document_json = 3;
+}
+
+message PartitionQueryResponse {
+  uint32 partition_id = 1;
+  uint64 topology_epoch = 2;
+  repeated PartitionDocument documents = 3;
+  QueryExplain explain = 4;
+  bool has_more = 5;
+  string request_id = 6;
 }
 
 message ExecuteQueryBatchRequest {
@@ -614,6 +715,10 @@ message QueryExplain {
   string plan = 7;
   uint64 custom_predicate_candidates = 8;
   uint64 custom_predicate_matches = 9;
+  uint32 partitions_planned = 10;
+  uint32 partitions_completed = 11;
+  uint64 coordinator_rows_buffered = 12;
+  uint64 coordinator_bytes_received = 13;
 }
 
 message FunctionField {

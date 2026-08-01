@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use srotara_catalog::{CollectionDefinition, SchemaError};
+use srotara_cluster::{ClusterError, Topology};
 use thiserror::Error;
 
 /// Only configuration schema version accepted by Phase 0.
@@ -46,6 +47,9 @@ pub struct ServerConfig {
     /// Correlated query-batch scheduler bounds.
     #[serde(default)]
     pub query: QueryConfig,
+    /// Optional static clustered-query topology. Omission preserves the single-server path.
+    #[serde(default)]
+    pub cluster: Option<ClusterConfig>,
     /// Grace period for application-level shutdown work.
     pub shutdown_grace_ms: u64,
     /// Structured log configuration.
@@ -56,6 +60,25 @@ pub struct ServerConfig {
     /// Collection definitions reconciled before readiness.
     #[serde(default)]
     pub collections: Vec<CollectionDefinition>,
+}
+
+/// Phase 9 static ownership and distributed-query resource bounds.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// Complete, epoch-versioned virtual-partition ownership map.
+    pub topology: Topology,
+    /// Secret key bytes encoded as 64 lowercase hexadecimal characters for cursor signatures.
+    pub cursor_signing_key_sha256: String,
+    /// Maximum partition RPCs in flight for one coordinator.
+    #[serde(default = "default_cluster_query_parallelism")]
+    pub query_parallelism: usize,
+    /// Maximum topology-refresh retries for an idempotent query.
+    #[serde(default = "default_cluster_query_retries")]
+    pub query_retries: usize,
+    /// Per-partition query timeout.
+    #[serde(default = "default_cluster_partition_timeout_ms")]
+    pub partition_timeout_ms: u64,
 }
 
 /// Bounded mutable storage sizes.
@@ -338,6 +361,15 @@ pub enum ConfigError {
     /// Bootstrap collection names collide under the Phase 1 case rule.
     #[error("bootstrap collection names must be unique ignoring ASCII case")]
     DuplicateCollection,
+    /// Static cluster topology is incomplete, unsafe, or inconsistent with this node.
+    #[error("invalid cluster topology: {0}")]
+    Cluster(#[from] ClusterError),
+    /// Cluster cursor key or local membership is invalid.
+    #[error("invalid cluster configuration")]
+    InvalidClusterConfiguration,
+    /// Production node-to-node endpoints must use TLS.
+    #[error("production cluster internode endpoints require https")]
+    ProductionClusterRequiresTls,
 }
 
 impl ServerConfig {
@@ -528,6 +560,57 @@ impl ServerConfig {
                 maximum: self.query.global_batch_parallelism as u64,
                 actual: self.query.max_batch_parallelism as u64,
             });
+        }
+        if let Some(cluster) = &self.cluster {
+            cluster.topology.validate()?;
+            if !cluster
+                .topology
+                .nodes
+                .iter()
+                .any(|node| node.id == self.node_id)
+                || cluster
+                    .topology
+                    .partitions_for_node(&self.node_id)
+                    .is_empty()
+                || cluster.cursor_signing_key_sha256.len() != 64
+                || !cluster
+                    .cursor_signing_key_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(ConfigError::InvalidClusterConfiguration);
+            }
+            validate_range(
+                "cluster.query_parallelism",
+                cluster.query_parallelism as u64,
+                1,
+                1_024,
+            )?;
+            validate_range("cluster.query_retries", cluster.query_retries as u64, 0, 8)?;
+            validate_range(
+                "cluster.partition_timeout_ms",
+                cluster.partition_timeout_ms,
+                1,
+                300_000,
+            )?;
+            if self.mode == Mode::Production
+                && cluster
+                    .topology
+                    .nodes
+                    .iter()
+                    .any(|node| !node.internode_endpoint.starts_with("https://"))
+            {
+                return Err(ConfigError::ProductionClusterRequiresTls);
+            }
+            if self.mode == Mode::Production
+                && (self.grpc.tls.client_ca_path.is_none()
+                    || !self.security.principals.iter().any(|principal| {
+                        principal.role == Role::Admin
+                            && principal.client_certificate_sha256.is_some()
+                    }))
+            {
+                return Err(ConfigError::ProductionClusterRequiresTls);
+            }
         }
         validate_range("shutdown_grace_ms", self.shutdown_grace_ms, 1, 300_000)?;
 
@@ -729,6 +812,18 @@ const fn default_batch_item_timeout_ms() -> u64 {
     30_000
 }
 
+const fn default_cluster_query_parallelism() -> usize {
+    32
+}
+
+const fn default_cluster_query_retries() -> usize {
+    1
+}
+
+const fn default_cluster_partition_timeout_ms() -> u64 {
+    30_000
+}
+
 const fn default_principal_requests_per_second() -> u32 {
     10_000
 }
@@ -768,6 +863,7 @@ mod tests {
             security: SecurityConfig::default(),
             storage: StorageConfig::default(),
             query: QueryConfig::default(),
+            cluster: None,
             shutdown_grace_ms: 5_000,
             log: LogConfig {
                 filter: "info".to_owned(),

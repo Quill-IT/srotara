@@ -262,6 +262,9 @@ async fn query(server: &TestServer) -> api::QueryResponse {
                     }),
                 }],
             }),
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
         })
         .await
         .expect("custom query")

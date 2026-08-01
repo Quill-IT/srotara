@@ -5,6 +5,7 @@ mod data_dir;
 mod security;
 mod service;
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -14,11 +15,13 @@ use std::time::Duration;
 use data_dir::{DataDirectoryError, DataDirectoryLock};
 use serde::Serialize;
 use service::ServiceState;
+use srotara_api::v1::cluster_query_service_server::ClusterQueryServiceServer;
 use srotara_api::v1::collection_service_server::CollectionServiceServer;
 use srotara_api::v1::document_service_server::DocumentServiceServer;
 use srotara_api::v1::function_service_server::FunctionServiceServer;
 use srotara_api::v1::lifecycle_service_server::LifecycleServiceServer;
 use srotara_api::v1::query_service_server::QueryServiceServer;
+use srotara_api::v1::topology_service_server::TopologyServiceServer;
 use srotara_catalog::{Catalog, CatalogError};
 use srotara_engine::{DocumentEngine, EngineConfig, EngineError};
 use srotara_functions::{FunctionRegistry, FunctionRegistryConfig, RegistryError};
@@ -26,7 +29,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::transport::{Certificate, ClientTlsConfig, Identity, Server, ServerTlsConfig};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -118,21 +121,49 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         .transpose()?
         .flatten();
     let authenticator = Authenticator::new(&config.source.security);
-    let document_engine = Arc::new(DocumentEngine::open(
-        &config.source.data_dir,
-        Arc::clone(&catalog),
-        EngineConfig {
-            recovery_log_bytes: config.source.storage.recovery_log_bytes,
-            primary_delta_bytes: config.source.storage.primary_delta_bytes,
-            compaction_generation_trigger: config.source.storage.compaction_generation_trigger,
-            compaction_max_input_bytes: config.source.storage.compaction_max_input_bytes,
-            compaction_memory_budget_bytes: config.source.storage.compaction_memory_budget_bytes,
-            compaction_io_bytes_per_second: config.source.storage.compaction_io_bytes_per_second,
-            compaction_cpu_yield_documents: config.source.storage.compaction_cpu_yield_documents,
-            minimum_free_disk_bytes: config.source.storage.minimum_free_disk_bytes,
-            emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
-        },
-    )?);
+    let cluster_client_tls = if config.source.cluster.is_some() && config.source.grpc.tls.enabled {
+        Some(prepare_client_tls(&config.source.grpc.tls)?)
+    } else {
+        None
+    };
+    let engine_config = EngineConfig {
+        recovery_log_bytes: config.source.storage.recovery_log_bytes,
+        primary_delta_bytes: config.source.storage.primary_delta_bytes,
+        compaction_generation_trigger: config.source.storage.compaction_generation_trigger,
+        compaction_max_input_bytes: config.source.storage.compaction_max_input_bytes,
+        compaction_memory_budget_bytes: config.source.storage.compaction_memory_budget_bytes,
+        compaction_io_bytes_per_second: config.source.storage.compaction_io_bytes_per_second,
+        compaction_cpu_yield_documents: config.source.storage.compaction_cpu_yield_documents,
+        minimum_free_disk_bytes: config.source.storage.minimum_free_disk_bytes,
+        emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
+    };
+    let mut partition_engines = HashMap::new();
+    let document_engine = if let Some(cluster) = &config.source.cluster {
+        for partition_id in cluster.topology.partitions_for_node(&config.source.node_id) {
+            let root = config
+                .source
+                .data_dir
+                .join("partitions")
+                .join(partition_id.to_string());
+            let engine = Arc::new(DocumentEngine::open(
+                &root,
+                Arc::clone(&catalog),
+                engine_config,
+            )?);
+            partition_engines.insert(partition_id, engine);
+        }
+        partition_engines
+            .values()
+            .next()
+            .cloned()
+            .ok_or(ServerError::SecurityConfiguration)?
+    } else {
+        Arc::new(DocumentEngine::open(
+            &config.source.data_dir,
+            Arc::clone(&catalog),
+            engine_config,
+        )?)
+    };
     let function_registry = Arc::new(FunctionRegistry::open(
         &config.source.data_dir,
         FunctionRegistryConfig::default(),
@@ -144,23 +175,35 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         shutdown_tx,
         catalog,
         Arc::clone(&document_engine),
+        partition_engines.clone(),
         function_registry,
         config.source.query.clone(),
+        config.source.cluster.clone(),
+        cluster_client_tls,
         (
             config.source.security.max_bulk_items,
             config.source.security.max_bulk_bytes,
         ),
     );
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
-    let flush_engine = Arc::clone(&document_engine);
+    let flush_engines = if partition_engines.is_empty() {
+        vec![Arc::clone(&document_engine)]
+    } else {
+        partition_engines.values().cloned().collect()
+    };
     let flush_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(flush_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let engine = Arc::clone(&flush_engine);
-                    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || engine.maintain_all()).await {
+                    let engines = flush_engines.clone();
+                    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
+                        for engine in engines {
+                            engine.maintain_all()?;
+                        }
+                        Ok::<(), EngineError>(())
+                    }).await {
                         error!(%error, "document_background_maintenance_failed");
                     }
                 }
@@ -273,6 +316,18 @@ async fn serve_data_listener(
         QueryServiceServer::new(state.clone())
             .max_decoding_message_size(grpc.max_decoding_message_bytes)
             .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let topology = secured(
+        TopologyServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let cluster_queries = secured(
+        ClusterQueryServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
         interceptor,
     );
     server_builder(&grpc, tls)?
@@ -281,6 +336,8 @@ async fn serve_data_listener(
         .add_service(lifecycle)
         .add_service(documents)
         .add_service(queries)
+        .add_service(topology)
+        .add_service(cluster_queries)
         .serve_with_incoming_shutdown(
             TcpListenerStream::new(listener),
             shutdown_signal(state, shutdown),
@@ -373,6 +430,18 @@ async fn serve_combined_listener(
             .max_encoding_message_size(grpc.max_encoding_message_bytes),
         interceptor.clone(),
     );
+    let topology = secured(
+        TopologyServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
+    let cluster_queries = secured(
+        ClusterQueryServiceServer::new(state.clone())
+            .max_decoding_message_size(grpc.max_decoding_message_bytes)
+            .max_encoding_message_size(grpc.max_encoding_message_bytes),
+        interceptor.clone(),
+    );
     let functions = secured(
         FunctionServiceServer::new(state.clone())
             .max_decoding_message_size(grpc.max_decoding_message_bytes)
@@ -386,6 +455,8 @@ async fn serve_combined_listener(
         .add_service(collections)
         .add_service(documents)
         .add_service(queries)
+        .add_service(topology)
+        .add_service(cluster_queries)
         .add_service(functions)
         .serve_with_incoming_shutdown(
             TcpListenerStream::new(listener),
@@ -472,6 +543,27 @@ fn prepare_tls(config: &TlsConfig) -> Result<Option<ServerTlsConfig>, ServerErro
         tls = tls.client_ca_root(Certificate::from_pem(client_ca));
     }
     Ok(Some(tls))
+}
+
+fn prepare_client_tls(config: &TlsConfig) -> Result<ClientTlsConfig, ServerError> {
+    let certificate = config
+        .certificate_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .ok_or(ServerError::SecurityConfiguration)?;
+    let private_key = config
+        .private_key_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .ok_or(ServerError::SecurityConfiguration)?;
+    let client_ca = config
+        .client_ca_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .ok_or(ServerError::SecurityConfiguration)?;
+    Ok(ClientTlsConfig::new()
+        .identity(Identity::from_pem(certificate, private_key))
+        .ca_certificate(Certificate::from_pem(client_ca)))
 }
 
 fn publish_ready_file(

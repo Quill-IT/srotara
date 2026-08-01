@@ -11,6 +11,7 @@ build = "build.rs"
 [dependencies]
 srotara-api.workspace = true
 srotara-catalog.workspace = true
+srotara-cluster.workspace = true
 srotara-engine.workspace = true
 srotara-functions.workspace = true
 srotara-observability.workspace = true
@@ -38,6 +39,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+srotara-client.workspace = true
 srotara-testkit.workspace = true
 http.workspace = true
 http-body-util.workspace = true
