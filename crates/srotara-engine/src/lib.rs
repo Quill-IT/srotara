@@ -19,6 +19,7 @@ use srotara_catalog::{
     Cardinality, Catalog, CatalogError, CollectionDescriptor, DocumentOverride, IndexType,
     NormalizedField, ValueType,
 };
+use srotara_functions::FunctionError;
 use srotara_index::{
     DocumentTable, DocumentTableBuilder, DocumentTableEntry, EqualityBuilder, EqualityError,
     EqualityIndex, EqualityTerm, ImmutablePrimaryBuilder, MutableDocumentDelta,
@@ -164,6 +165,20 @@ pub struct QueryExplain {
     pub mapped_index_bytes: u64,
     /// Human-readable deterministic plan summary.
     pub plan: String,
+    /// Visible, built-in-matching candidates presented to the pinned custom predicate.
+    pub custom_predicate_candidates: u64,
+    /// Candidates accepted by the custom predicate.
+    pub custom_predicate_matches: u64,
+}
+
+/// Transport-independent custom predicate invoked against a validated mapped record view.
+pub trait RowPredicate: Send + Sync {
+    /// Stable fingerprint binding pagination to the exact function version and arguments.
+    fn fingerprint(&self) -> [u8; 32];
+    /// Maximum rows this predicate policy permits in one query.
+    fn maximum_candidates(&self) -> usize;
+    /// Evaluates only fields selected by the implementation from the validated record.
+    fn evaluate(&self, record: RecordView<'_>) -> Result<bool, FunctionError>;
 }
 
 /// Query result ordered by stable collection-local document ID.
@@ -271,6 +286,9 @@ pub enum EngineError {
     /// Pagination cursor is malformed, corrupt, or belongs to another query.
     #[error("invalid query cursor")]
     CursorInvalid,
+    /// Sandboxed predicate failed with a stable safe error.
+    #[error(transparent)]
+    Function(#[from] FunctionError),
     /// Recovery structure is corrupt or unavailable.
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
@@ -584,7 +602,7 @@ impl DocumentEngine {
             return Err(EngineError::Schema("query limit is invalid"));
         }
         self.collection(collection)?
-            .query(expression, projection, limit, None)
+            .query(expression, projection, limit, None, None)
     }
 
     /// Executes one deterministic document-ID page after an optional bound cursor.
@@ -601,7 +619,25 @@ impl DocumentEngine {
             return Err(EngineError::Schema("query limit is invalid"));
         }
         self.collection(collection)?
-            .query(expression, projection, limit, cursor)
+            .query(expression, projection, limit, cursor, None)
+    }
+
+    /// Executes a page and evaluates one pinned predicate after indexed/built-in reduction.
+    pub fn query_page_with_predicate(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+        predicate: &dyn RowPredicate,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.collection(collection)?
+            .query(expression, projection, limit, cursor, Some(predicate))
     }
 
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
@@ -1157,6 +1193,7 @@ impl CollectionStore {
         projection: &[String],
         limit: usize,
         cursor: Option<&str>,
+        predicate: Option<&dyn RowPredicate>,
     ) -> Result<QueryResult, EngineError> {
         if self.secondary_quarantined.load(Ordering::Acquire) {
             return Err(EngineError::Equality(EqualityError::Corrupt(
@@ -1169,7 +1206,13 @@ impl CollectionStore {
                 "query requires a positive indexed equality or range anchor",
             ));
         }
-        let fingerprint = query_fingerprint(&self.descriptor, expression, projection);
+        let predicate_fingerprint = predicate.map(RowPredicate::fingerprint);
+        let fingerprint = query_fingerprint(
+            &self.descriptor,
+            expression,
+            projection,
+            predicate_fingerprint,
+        );
         let after_document_id = cursor
             .map(|value| decode_cursor(&self.descriptor, fingerprint, value))
             .transpose()?
@@ -1195,8 +1238,12 @@ impl CollectionStore {
                         .try_into()
                         .unwrap_or(u64::MAX),
                 ),
-            plan: "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation"
-                .to_owned(),
+            plan: if predicate.is_some() {
+                "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation -> wasm-predicate -> projection"
+            } else {
+                "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation -> projection"
+            }
+            .to_owned(),
             ..QueryExplain::default()
         };
         let mut candidates = BTreeSet::new();
@@ -1268,6 +1315,21 @@ impl CollectionStore {
                 || !evaluate_record_expression(&compiled, view)?
             {
                 continue;
+            }
+            if let Some(predicate) = predicate {
+                let candidate_count = usize::try_from(explain.custom_predicate_candidates)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                if candidate_count > predicate.maximum_candidates() {
+                    return Err(EngineError::Function(FunctionError::ResourceLimit));
+                }
+                explain.custom_predicate_candidates =
+                    explain.custom_predicate_candidates.saturating_add(1);
+                if !predicate.evaluate(view)? {
+                    continue;
+                }
+                explain.custom_predicate_matches =
+                    explain.custom_predicate_matches.saturating_add(1);
             }
             let json = record_json(&self.descriptor, view, projection)?;
             documents.push(Document {
@@ -2515,6 +2577,7 @@ fn query_fingerprint(
     descriptor: &CollectionDescriptor,
     expression: &Expression,
     projection: &[String],
+    predicate: Option<[u8; 32]>,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"srotara-query-v1");
@@ -2524,6 +2587,9 @@ fn query_fingerprint(
     for field in projection {
         digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
         digest.update(field.as_bytes());
+    }
+    if let Some(predicate) = predicate {
+        digest.update(predicate);
     }
     digest.finalize().into()
 }

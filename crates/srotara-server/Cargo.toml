@@ -12,10 +12,12 @@ build = "build.rs"
 srotara-api.workspace = true
 srotara-catalog.workspace = true
 srotara-engine.workspace = true
+srotara-functions.workspace = true
 srotara-observability.workspace = true
 srotara-query.workspace = true
 srotara-storage.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 base64.workspace = true
 async-stream.workspace = true
 clap.workspace = true
@@ -43,6 +45,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 rcgen = "0.14.8"
 tempfile.workspace = true
+wat = "1.240.0"
 
 [lints]
 workspace = true

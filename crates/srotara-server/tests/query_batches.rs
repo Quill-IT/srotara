@@ -97,6 +97,7 @@ fn item(
             limit,
             explain: true,
             cursor: String::new(),
+            custom_predicate: None,
         }),
         timeout_ms,
         deduplication_key: deduplication_key.to_owned(),
@@ -274,6 +275,7 @@ async fn correlated_batch_streams_completion_order_chunks_errors_and_metrics() {
             limit: 10,
             explain: true,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect("unary")
@@ -463,6 +465,7 @@ async fn batch_admission_deadlines_disconnect_and_unary_fairness_are_bounded() {
             limit: 10,
             explain: false,
             cursor: String::new(),
+            custom_predicate: None,
         })
         .await
         .expect("unary remains fair")

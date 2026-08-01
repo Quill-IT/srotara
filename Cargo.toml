@@ -27,6 +27,7 @@ authors = ["Quill IT"]
 srotara-api = { path = "crates/srotara-api", version = "=0.1.0-alpha.1" }
 srotara-catalog = { path = "crates/srotara-catalog", version = "=0.1.0-alpha.1" }
 srotara-engine = { path = "crates/srotara-engine", version = "=0.1.0-alpha.1" }
+srotara-functions = { path = "crates/srotara-functions", version = "=0.1.0-alpha.1" }
 srotara-index = { path = "crates/srotara-index", version = "=0.1.0-alpha.1" }
 srotara-observability = { path = "crates/srotara-observability", version = "=0.1.0-alpha.1" }
 srotara-query = { path = "crates/srotara-query", version = "=0.1.0-alpha.1" }
@@ -65,6 +66,7 @@ tower = { version = "0.5.2", features = ["limit", "load-shed", "timeout"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
 uuid = { version = "1.17.0", features = ["serde", "v4"] }
+wasmtime = { version = "36.0.8", default-features = false, features = ["cranelift", "runtime"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 
 [workspace.lints.rust]

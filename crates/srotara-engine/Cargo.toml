@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 srotara-catalog.workspace = true
+srotara-functions.workspace = true
 srotara-index.workspace = true
 srotara-query.workspace = true
 srotara-storage.workspace = true
