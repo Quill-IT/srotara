@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Quill-IT/srotara/benchmark-results/schema-v2.json",
+  "title": "Srotara Phase 0 Open-Loop Benchmark Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "benchmark",
+    "timestamp_epoch_seconds",
+    "run_id",
+    "server",
+    "environment",
+    "resource_profile",
+    "workload",
+    "host_metrics",
+    "result"
+  ],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "benchmark": { "const": "phase0-open-loop-single-node" },
+    "timestamp_epoch_seconds": { "type": "integer", "minimum": 0 },
+    "run_id": { "type": "string", "minLength": 16, "maxLength": 64 },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["product", "commit", "endpoint"],
+      "properties": {
+        "product": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "endpoint": { "type": "string", "minLength": 1 }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operating_system", "architecture", "logical_cpus_visible", "performance_authority"],
+      "properties": {
+        "operating_system": { "type": "string", "minLength": 1 },
+        "architecture": { "type": "string", "minLength": 1 },
+        "logical_cpus_visible": { "type": "integer", "minimum": 1 },
+        "performance_authority": { "enum": ["authoritative", "functional-only"] }
+      }
+    },
+    "resource_profile": { "enum": ["linux-2cpu-8gb", "linux-4cpu-16gb"] },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "collection",
+        "records",
+        "target_rps",
+        "duration_seconds",
+        "warmup_seconds",
+        "workers",
+        "queue_per_worker",
+        "request_correlation"
+      ],
+      "properties": {
+        "operation": { "enum": ["key-hit", "key-miss", "string-equality", "numeric-range"] },
+        "collection": { "type": "string", "minLength": 1 },
+        "records": { "type": "integer", "minimum": 1 },
+        "target_rps": { "type": "integer", "minimum": 1 },
+        "duration_seconds": { "type": "integer", "minimum": 1 },
+        "warmup_seconds": { "type": "integer", "minimum": 0 },
+        "workers": { "type": "integer", "minimum": 1 },
+        "queue_per_worker": { "type": "integer", "minimum": 1 },
+        "request_correlation": { "type": "string", "minLength": 1 }
+      }
+    },
+    "host_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capture",
+        "server_process_id",
+        "rss_bytes_before",
+        "rss_bytes_after",
+        "mapped_virtual_bytes_before",
+        "mapped_virtual_bytes_after",
+        "minor_page_faults_delta",
+        "major_page_faults_delta",
+        "cpu_ticks_delta",
+        "user_cpu_ticks_delta",
+        "system_cpu_ticks_delta",
+        "disk_read_bytes_delta",
+        "disk_write_bytes_delta",
+        "network_receive_bytes_delta",
+        "network_transmit_bytes_delta",
+        "allocation_bytes_per_second"
+      ],
+      "properties": {
+        "capture": { "enum": ["linux-procfs", "not-captured"] },
+        "server_process_id": { "type": ["integer", "null"], "minimum": 1 },
+        "rss_bytes_before": { "$ref": "#/$defs/nullableCounter" },
+        "rss_bytes_after": { "$ref": "#/$defs/nullableCounter" },
+        "mapped_virtual_bytes_before": { "$ref": "#/$defs/nullableCounter" },
+        "mapped_virtual_bytes_after": { "$ref": "#/$defs/nullableCounter" },
+        "minor_page_faults_delta": { "$ref": "#/$defs/nullableCounter" },
+        "major_page_faults_delta": { "$ref": "#/$defs/nullableCounter" },
+        "cpu_ticks_delta": { "$ref": "#/$defs/nullableCounter" },
+        "user_cpu_ticks_delta": { "$ref": "#/$defs/nullableCounter" },
+        "system_cpu_ticks_delta": { "$ref": "#/$defs/nullableCounter" },
+        "disk_read_bytes_delta": { "$ref": "#/$defs/nullableCounter" },
+        "disk_write_bytes_delta": { "$ref": "#/$defs/nullableCounter" },
+        "network_receive_bytes_delta": { "$ref": "#/$defs/nullableCounter" },
+        "network_transmit_bytes_delta": { "$ref": "#/$defs/nullableCounter" },
+        "allocation_bytes_per_second": { "$ref": "#/$defs/nullableCounter" }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "offered",
+        "admitted",
+        "completed",
+        "errors",
+        "rejected_arrivals",
+        "achieved_completions_per_second",
+        "end_to_end_latency_microseconds",
+        "service_latency_microseconds",
+        "scheduler_and_queue_delay_microseconds"
+      ],
+      "properties": {
+        "offered": { "type": "integer", "minimum": 1 },
+        "admitted": { "type": "integer", "minimum": 0 },
+        "completed": { "type": "integer", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 },
+        "rejected_arrivals": { "type": "integer", "minimum": 0 },
+        "achieved_completions_per_second": { "type": "number", "minimum": 0 },
+        "end_to_end_latency_microseconds": { "$ref": "#/$defs/latency" },
+        "service_latency_microseconds": { "$ref": "#/$defs/latency" },
+        "scheduler_and_queue_delay_microseconds": { "$ref": "#/$defs/latency" }
+      }
+    }
+  },
+  "$defs": {
+    "nullableCounter": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "latency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minimum", "p50", "p95", "p99", "p999", "maximum"],
+      "properties": {
+        "minimum": { "type": "integer", "minimum": 0 },
+        "p50": { "type": "integer", "minimum": 0 },
+        "p95": { "type": "integer", "minimum": 0 },
+        "p99": { "type": "integer", "minimum": 0 },
+        "p999": { "type": "integer", "minimum": 0 },
+        "maximum": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

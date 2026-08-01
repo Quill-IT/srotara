@@ -61,6 +61,8 @@ query:
   response_chunk_documents: 256
   response_channel_capacity: 32
   default_item_timeout_ms: 30000
+performance:
+  sample_rate: 1024
 shutdown_grace_ms: 30000
 log:
   filter: info

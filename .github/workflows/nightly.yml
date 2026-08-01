@@ -78,6 +78,8 @@ jobs:
           cargo build --release --locked -p srotara-benchmarks --bin lifecycle-load
           cargo build --release --locked -p srotara-benchmarks --bin catalog-load
           cargo build --release --locked -p srotara-benchmarks --bin primary-layout-bench
+          cargo build --release --locked -p srotara-benchmarks --bin engine-hot-path-bench
+          cargo build --release --locked -p srotara-benchmarks --bin open-loop-load
 
       - name: Repeated server lifecycle
         run: |
@@ -113,6 +115,13 @@ jobs:
 
       - name: Frozen primary-index layout benchmark
         run: target/release/primary-layout-bench --output artifacts/phase1-primary-layout.json
+
+      - name: Phase 0 in-process hot-path attribution benchmark
+        run: |
+          target/release/engine-hot-path-bench \
+            --records 50000 \
+            --iterations 100000 \
+            --output artifacts/phase0-engine-hot-path.json
 
       - name: Phase 7 production TLS, mTLS, authorization, and principal fairness
         run: |

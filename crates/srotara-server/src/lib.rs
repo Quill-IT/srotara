@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use data_dir::{DataDirectoryError, DataDirectoryLock};
 use serde::Serialize;
-use service::ServiceState;
+use service::{ServiceLimits, ServiceState};
 use srotara_api::v1::cluster_query_service_server::ClusterQueryServiceServer;
 use srotara_api::v1::collection_service_server::CollectionServiceServer;
 use srotara_api::v1::document_service_server::DocumentServiceServer;
@@ -136,6 +136,7 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         compaction_cpu_yield_documents: config.source.storage.compaction_cpu_yield_documents,
         minimum_free_disk_bytes: config.source.storage.minimum_free_disk_bytes,
         emergency_reserve_bytes: config.source.storage.emergency_reserve_bytes,
+        performance_sample_rate: config.source.performance.sample_rate,
     };
     let mut partition_engines = HashMap::new();
     let document_engine = if let Some(cluster) = &config.source.cluster {
@@ -180,10 +181,11 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         config.source.query.clone(),
         config.source.cluster.clone(),
         cluster_client_tls,
-        (
-            config.source.security.max_bulk_items,
-            config.source.security.max_bulk_bytes,
-        ),
+        ServiceLimits {
+            performance_sample_rate: config.source.performance.sample_rate,
+            max_bulk_items: config.source.security.max_bulk_items,
+            max_bulk_bytes: config.source.security.max_bulk_bytes,
+        },
     );
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
     let flush_engines = if partition_engines.is_empty() {

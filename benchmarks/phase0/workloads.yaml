@@ -1,0 +1,184 @@
+contract_version: 1
+authority:
+  performance_os: linux
+  windows: functional_build_and_integration_only
+  comparison_rule: same_physical_host_kernel_cpu_affinity_storage_network_dataset_client_and_duration
+
+resource_profiles:
+  linux-2cpu-8gb:
+    cpu_limit: 2
+    memory_bytes: 8589934592
+    expectation: measured_independently
+  linux-4cpu-16gb:
+    cpu_limit: 4
+    memory_bytes: 17179869184
+    expectation: measured_independently
+
+dataset_tiers:
+  routine:
+    records: 1000000
+    seed: 20260801
+  qualification:
+    records: 10000000
+    seed: 20260801
+  fields:
+    primary_key: string_record_8_digit
+    string_low_cardinality: 10
+    string_medium_cardinality: 1000
+    string_high_cardinality: unique
+    numeric_distribution: sequential_int64
+    payload_bytes: [128, 1024, 10240]
+
+required_matrix:
+  dataset_records: [1000000, 10000000, larger_than_configured_heap_budget]
+  primary_keys:
+    types: [string, int64, bytes]
+    byte_lengths: [8, 24, 128, 4096]
+  projections:
+    document_bytes: [128, 1024, 10240]
+    fields: [primary_key_only, two_fields, full]
+  exact_strings:
+    byte_lengths: [0, 8, 32, 128, maximum_supported]
+    shapes: [random, shared_prefix, unicode]
+    cardinality: [low, medium, high, unique]
+    outcomes: [hit, miss]
+  selectivity:
+    absolute_candidates: [0, 1, 10, 100, 1000, 10000]
+    percentage_candidates: [0.1, 1, 10]
+  query_shapes:
+    - equality
+    - range
+    - boolean_and
+    - boolean_or
+    - boolean_not
+    - anchored_residual
+    - pagination
+    - correlated_batch
+  access_distributions: [uniform, zipfian, hot_key, all_hit, all_miss, mixed_hit_miss]
+  generation_states:
+    - immutable_base_only
+    - active_delta
+    - sealed_generations_1
+    - sealed_generations_2
+    - sealed_generations_4
+    - sealed_generations_8
+    - replacements_tombstones_and_stale_postings
+  concurrency: [1, 2, 4, 8, 16, 32, saturation]
+  mapping_states: [warm, cold_page_fault_sensitive, restart]
+  traffic:
+    - reads_only
+    - read_put_delete_90_5_5
+    - query_heavy
+    - continuous_ingest
+    - maintenance
+    - ttl_cleanup
+  security: [development_plaintext, production_tls_auth]
+
+measurement:
+  repetitions: 5
+  warmup_seconds: 60
+  duration_seconds: 300
+  latency_percentiles: [50, 95, 99, 99.9]
+  arrival_model: open_loop
+  saturation_search: step_target_rps_until_p99_or_error_knee
+  required_host_metrics:
+    - cpu_user_system
+    - rss_bytes
+    - mapped_bytes
+    - major_minor_page_faults
+    - allocation_rate
+    - disk_read_write_bytes
+    - network_bytes
+  reproducibility_gate:
+    throughput_variance_percent_max: 5
+    p99_variance_percent_max: 10
+
+workloads:
+  - id: key-hit-warm-full
+    operation: key-hit
+    cache_state: warm
+    projection: full
+  - id: key-hit-warm-primary-only
+    operation: key-hit
+    cache_state: warm
+    projection: [id]
+  - id: key-miss-warm
+    operation: key-miss
+    cache_state: warm
+  - id: string-equality-1
+    operation: string-equality
+    expected_candidates: 1
+    limit: 100
+  - id: string-equality-100
+    operation: string-equality
+    expected_candidates: 100
+    limit: 100
+  - id: string-equality-10000
+    operation: string-equality
+    expected_candidates: 10000
+    limit: 100
+  - id: numeric-range-100
+    operation: numeric-range
+    expected_candidates: 100
+    limit: 100
+  - id: numeric-range-1000
+    operation: numeric-range
+    expected_candidates: 1000
+    limit: 100
+  - id: mixed-90r-5w-5q
+    operation: mixed
+    key_reads_percent: 90
+    writes_percent: 5
+    indexed_queries_percent: 5
+  - id: maintenance-mixed
+    operation: mixed_with_maintenance
+    foreground: mixed-90r-5w-5q
+    maintenance: [flush, seal, compaction, expiration_cleanup]
+
+peers:
+  - id: dragonfly
+    category: redis_protocol_key_value
+    baseline_version_as_of_2026_08_01: 1.39.0
+    required_version_field: immutable_container_digest
+    public_sources:
+      - https://www.dragonflydb.io/docs/getting-started/docker
+      - https://github.com/dragonflydb/dragonfly/releases/tag/v1.39.0
+  - id: garnet
+    category: redis_protocol_key_value
+    baseline_version_as_of_2026_08_01: 2.1.0
+    required_version_field: immutable_container_digest
+    public_sources:
+      - https://microsoft.github.io/garnet/docs/getting-started
+      - https://github.com/microsoft/garnet/releases/tag/v2.1.0
+  - id: valkey
+    category: redis_protocol_key_value
+    baseline_version_as_of_2026_08_01: 9.1.1
+    required_version_field: immutable_container_digest
+    public_sources:
+      - https://valkey.io/topics/installation
+      - https://github.com/valkey-io/valkey/releases/tag/9.1.1
+  - id: redis
+    category: redis_protocol_key_value
+    baseline_version_as_of_2026_08_01: 8.10.0
+    required_version_field: immutable_container_digest
+    public_sources:
+      - https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/docker/
+      - https://github.com/redis/redis/releases/tag/8.10.0
+  - id: redis-search
+    category: indexed_document
+    baseline_version_as_of_2026_08_01: 8.10.0
+    required_version_field: immutable_container_digest
+    public_sources:
+      - https://redis.io/docs/latest/develop/interact/search-and-query/
+      - https://github.com/redis/redis/releases/tag/8.10.0
+
+peer_run_required_metadata:
+  - product
+  - exact_version
+  - image_reference_with_sha256_digest
+  - source_urls
+  - complete_server_configuration
+  - persistence_mode
+  - durability_mode
+  - client_and_protocol
+  - unsupported_workload_notes

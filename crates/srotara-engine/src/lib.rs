@@ -56,6 +56,7 @@ pub const MAX_BATCH_ITEMS: usize = 1_024;
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum unique candidates admitted by one equality query.
 pub const MAX_QUERY_CANDIDATES: usize = 10_000_000;
+const RECORD_CHECKSUM_PAYLOAD_OFFSET: u64 = 84;
 
 /// Mapped mutable-generation configuration.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +79,8 @@ pub struct EngineConfig {
     pub minimum_free_disk_bytes: u64,
     /// Additional emergency reserve never consumed by normal writes.
     pub emergency_reserve_bytes: u64,
+    /// One out of every N read operations is attributed; zero disables sampling.
+    pub performance_sample_rate: u64,
 }
 
 impl Default for EngineConfig {
@@ -92,6 +95,7 @@ impl Default for EngineConfig {
             compaction_cpu_yield_documents: 4_096,
             minimum_free_disk_bytes: 1024 * 1024 * 1024,
             emergency_reserve_bytes: 256 * 1024 * 1024,
+            performance_sample_rate: 1_024,
         }
     }
 }
@@ -169,6 +173,34 @@ pub struct QueryExplain {
     pub custom_predicate_candidates: u64,
     /// Candidates accepted by the custom predicate.
     pub custom_predicate_matches: u64,
+    /// Query validation and typed-expression compilation time.
+    pub planning_ns: u64,
+    /// Query fingerprint and cursor validation time.
+    pub cursor_ns: u64,
+    /// Posting/range lookup and boolean candidate combination time.
+    pub candidate_generation_ns: u64,
+    /// Current-primary/document-table resolution time.
+    pub document_resolution_ns: u64,
+    /// Mapped record parsing and reference-validation time.
+    pub record_loading_ns: u64,
+    /// Residual predicate evaluation time.
+    pub predicate_ns: u64,
+    /// Projection and JSON response serialization time.
+    pub serialization_ns: u64,
+    /// Mutable plus immutable primary structures probed for candidates.
+    pub primary_generation_probes: u64,
+    /// Collection-state read-lock acquisition wait time.
+    pub state_lock_wait_ns: u64,
+    /// Collection-state read-lock hold time through response construction.
+    pub state_lock_hold_ns: u64,
+    /// Directory lookup and logical value decode time for returned fields.
+    pub field_decode_ns: u64,
+    /// Canonical record bytes read from mutable or immutable mappings.
+    pub record_bytes_read: u64,
+    /// Record payload bytes covered by repeated CRC32C validation.
+    pub bytes_checksummed: u64,
+    /// Fields decoded during record validation, predicate, and projection work.
+    pub fields_decoded: u64,
 }
 
 /// Transport-independent custom predicate invoked against a validated mapped record view.
@@ -179,6 +211,53 @@ pub trait RowPredicate: Send + Sync {
     fn maximum_candidates(&self) -> usize;
     /// Evaluates only fields selected by the implementation from the validated record.
     fn evaluate(&self, record: RecordView<'_>) -> Result<bool, FunctionError>;
+}
+
+/// Process-lifetime sampled attribution counters for read hot paths.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EnginePerformanceSnapshot {
+    /// Configured one-in-N sampling rate; zero means disabled.
+    pub sample_rate: u64,
+    /// Sampled primary-key operations, including misses and failures.
+    pub sampled_key_reads: u64,
+    /// Sampled query operations, including failures after validation.
+    pub sampled_queries: u64,
+    /// Cumulative collection catalog/cache lookup nanoseconds.
+    pub collection_lookup_ns: u64,
+    /// Cumulative canonical primary-key encoding nanoseconds.
+    pub key_encoding_ns: u64,
+    /// Cumulative mutable/immutable primary lookup nanoseconds.
+    pub primary_lookup_ns: u64,
+    /// Cumulative mutable plus immutable primary structures probed.
+    pub primary_generation_probes: u64,
+    /// Cumulative mapped record metadata/reference-validation nanoseconds.
+    pub record_validation_ns: u64,
+    /// Cumulative mapped record loading nanoseconds.
+    pub record_loading_ns: u64,
+    /// Cumulative query compilation nanoseconds.
+    pub query_planning_ns: u64,
+    /// Cumulative fingerprint/cursor validation nanoseconds.
+    pub query_cursor_ns: u64,
+    /// Cumulative candidate-generation nanoseconds.
+    pub candidate_generation_ns: u64,
+    /// Cumulative candidate primary/document-table resolution nanoseconds.
+    pub document_resolution_ns: u64,
+    /// Cumulative residual-predicate nanoseconds.
+    pub predicate_ns: u64,
+    /// Cumulative projection and JSON serialization nanoseconds.
+    pub serialization_ns: u64,
+    /// Cumulative collection-state read-lock acquisition wait nanoseconds.
+    pub state_lock_wait_ns: u64,
+    /// Cumulative collection-state read-lock hold nanoseconds.
+    pub state_lock_hold_ns: u64,
+    /// Cumulative field directory lookup and value decode nanoseconds.
+    pub field_decode_ns: u64,
+    /// Cumulative canonical record bytes read.
+    pub record_bytes_read: u64,
+    /// Cumulative record payload bytes checksummed.
+    pub bytes_checksummed: u64,
+    /// Cumulative fields decoded.
+    pub fields_decoded: u64,
 }
 
 /// Query result ordered by stable collection-local document ID.
@@ -320,6 +399,54 @@ pub struct DocumentEngine {
     config: EngineConfig,
     collections: RwLock<HashMap<Uuid, Arc<CollectionStore>>>,
     maintenance_guard: Mutex<()>,
+    performance: EnginePerformanceMetrics,
+}
+
+#[derive(Debug, Default)]
+struct EnginePerformanceMetrics {
+    sequence: AtomicU64,
+    sampled_key_reads: AtomicU64,
+    sampled_queries: AtomicU64,
+    collection_lookup_ns: AtomicU64,
+    key_encoding_ns: AtomicU64,
+    primary_lookup_ns: AtomicU64,
+    primary_generation_probes: AtomicU64,
+    record_validation_ns: AtomicU64,
+    record_loading_ns: AtomicU64,
+    query_planning_ns: AtomicU64,
+    query_cursor_ns: AtomicU64,
+    candidate_generation_ns: AtomicU64,
+    document_resolution_ns: AtomicU64,
+    predicate_ns: AtomicU64,
+    serialization_ns: AtomicU64,
+    state_lock_wait_ns: AtomicU64,
+    state_lock_hold_ns: AtomicU64,
+    field_decode_ns: AtomicU64,
+    record_bytes_read: AtomicU64,
+    bytes_checksummed: AtomicU64,
+    fields_decoded: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReadPerformanceTrace {
+    collection_lookup_ns: u64,
+    key_encoding_ns: u64,
+    primary_lookup_ns: u64,
+    primary_generation_probes: u64,
+    record_validation_ns: u64,
+    record_loading_ns: u64,
+    query_planning_ns: u64,
+    query_cursor_ns: u64,
+    candidate_generation_ns: u64,
+    document_resolution_ns: u64,
+    predicate_ns: u64,
+    serialization_ns: u64,
+    state_lock_wait_ns: u64,
+    state_lock_hold_ns: u64,
+    field_decode_ns: u64,
+    record_bytes_read: u64,
+    bytes_checksummed: u64,
+    fields_decoded: u64,
 }
 
 #[derive(Debug)]
@@ -422,6 +549,7 @@ impl DocumentEngine {
             config,
             collections: RwLock::new(HashMap::new()),
             maintenance_guard: Mutex::new(()),
+            performance: EnginePerformanceMetrics::default(),
         };
         let mut token = None;
         loop {
@@ -512,9 +640,26 @@ impl DocumentEngine {
         key: &PrimaryKey,
         projection: &[String],
     ) -> Result<Document, EngineError> {
-        let store = self.collection(collection)?;
-        let canonical_key = encode_primary_key(&store.descriptor, key)?;
-        store.get(&canonical_key, projection)
+        let mut trace = self.sample_read();
+        let started = trace.is_some().then(Instant::now);
+        let store = self.collection(collection);
+        if let Some(trace) = trace.as_mut() {
+            trace.collection_lookup_ns = elapsed_optional_ns(started);
+        }
+        let result = store.and_then(|store| {
+            let started = trace.is_some().then(Instant::now);
+            let canonical_key = encode_primary_key(&store.descriptor, key);
+            if let Some(trace) = trace.as_mut() {
+                trace.key_encoding_ns = elapsed_optional_ns(started);
+            }
+            canonical_key.and_then(|canonical_key| {
+                store.get_profiled(&canonical_key, projection, trace.as_mut())
+            })
+        });
+        if let Some(trace) = trace {
+            self.performance.record_key_read(trace);
+        }
+        result
     }
 
     /// Publishes a tombstone. Returns false for an already missing key.
@@ -635,8 +780,9 @@ impl DocumentEngine {
         if limit == 0 || limit > MAX_QUERY_LIMIT {
             return Err(EngineError::Schema("query limit is invalid"));
         }
-        self.collection(collection)?
-            .query(expression, projection, limit, None, None, None)
+        self.query_profiled(
+            collection, expression, projection, limit, None, None, None, false,
+        )
     }
 
     /// Executes one deterministic document-ID page after an optional bound cursor.
@@ -652,8 +798,9 @@ impl DocumentEngine {
         if limit == 0 || limit > MAX_QUERY_LIMIT {
             return Err(EngineError::Schema("query limit is invalid"));
         }
-        self.collection(collection)?
-            .query(expression, projection, limit, cursor, None, None)
+        self.query_profiled(
+            collection, expression, projection, limit, cursor, None, None, false,
+        )
     }
 
     /// Executes a page and evaluates one pinned predicate after indexed/built-in reduction.
@@ -670,13 +817,68 @@ impl DocumentEngine {
         if limit == 0 || limit > MAX_QUERY_LIMIT {
             return Err(EngineError::Schema("query limit is invalid"));
         }
-        self.collection(collection)?.query(
+        self.query_profiled(
+            collection,
             expression,
             projection,
             limit,
             cursor,
             None,
             Some(predicate),
+            false,
+        )
+    }
+
+    /// Executes a predicate query and enables detailed clock-based attribution when requested.
+    pub fn query_page_with_predicate_and_timing(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+        predicate: &dyn RowPredicate,
+        timing_requested: bool,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.query_profiled(
+            collection,
+            expression,
+            projection,
+            limit,
+            cursor,
+            None,
+            Some(predicate),
+            timing_requested,
+        )
+    }
+
+    /// Executes a query page and enables detailed clock-based stage attribution when requested.
+    pub fn query_page_with_timing(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+        timing_requested: bool,
+    ) -> Result<QueryResult, EngineError> {
+        expression.validate()?;
+        if limit == 0 || limit > MAX_QUERY_LIMIT {
+            return Err(EngineError::Schema("query limit is invalid"));
+        }
+        self.query_profiled(
+            collection,
+            expression,
+            projection,
+            limit,
+            cursor,
+            None,
+            None,
+            timing_requested,
         )
     }
 
@@ -694,14 +896,85 @@ impl DocumentEngine {
         if limit == 0 || limit > MAX_QUERY_LIMIT {
             return Err(EngineError::Schema("query limit is invalid"));
         }
-        self.collection(collection)?.query(
+        self.query_profiled(
+            collection,
             expression,
             projection,
             limit,
             None,
             Some(after_document_id),
             predicate,
+            false,
         )
+    }
+
+    /// Returns bounded process-lifetime sampled counters without per-key labels.
+    pub fn performance_snapshot(&self) -> EnginePerformanceSnapshot {
+        self.performance
+            .snapshot(self.config.performance_sample_rate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_profiled(
+        &self,
+        collection: &str,
+        expression: &Expression,
+        projection: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+        trusted_after_document_id: Option<u64>,
+        predicate: Option<&dyn RowPredicate>,
+        timing_requested: bool,
+    ) -> Result<QueryResult, EngineError> {
+        let mut trace = self.sample_read();
+        let timing_enabled = timing_requested || trace.is_some();
+        let started = trace.is_some().then(Instant::now);
+        let store = self.collection(collection);
+        if let Some(trace) = trace.as_mut() {
+            trace.collection_lookup_ns = elapsed_optional_ns(started);
+        }
+        let result = store.and_then(|store| {
+            store.query(
+                expression,
+                projection,
+                limit,
+                cursor,
+                trusted_after_document_id,
+                predicate,
+                timing_enabled,
+            )
+        });
+        if let Some(mut trace) = trace {
+            if let Ok(result) = &result {
+                trace.query_planning_ns = result.explain.planning_ns;
+                trace.query_cursor_ns = result.explain.cursor_ns;
+                trace.candidate_generation_ns = result.explain.candidate_generation_ns;
+                trace.document_resolution_ns = result.explain.document_resolution_ns;
+                trace.record_loading_ns = result.explain.record_loading_ns;
+                trace.predicate_ns = result.explain.predicate_ns;
+                trace.serialization_ns = result.explain.serialization_ns;
+                trace.primary_generation_probes = result.explain.primary_generation_probes;
+                trace.state_lock_wait_ns = result.explain.state_lock_wait_ns;
+                trace.state_lock_hold_ns = result.explain.state_lock_hold_ns;
+                trace.field_decode_ns = result.explain.field_decode_ns;
+                trace.record_bytes_read = result.explain.record_bytes_read;
+                trace.bytes_checksummed = result.explain.bytes_checksummed;
+                trace.fields_decoded = result.explain.fields_decoded;
+            }
+            self.performance.record_query(trace);
+        }
+        result
+    }
+
+    fn sample_read(&self) -> Option<ReadPerformanceTrace> {
+        let rate = self.config.performance_sample_rate;
+        (rate != 0
+            && self
+                .performance
+                .sequence
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(rate))
+        .then(ReadPerformanceTrace::default)
     }
 
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
@@ -732,6 +1005,83 @@ impl DocumentEngine {
                 .entry(descriptor.collection_id)
                 .or_insert(opened),
         ))
+    }
+}
+
+impl EnginePerformanceMetrics {
+    fn record_common(&self, trace: ReadPerformanceTrace) {
+        self.collection_lookup_ns
+            .fetch_add(trace.collection_lookup_ns, Ordering::Relaxed);
+        self.key_encoding_ns
+            .fetch_add(trace.key_encoding_ns, Ordering::Relaxed);
+        self.primary_lookup_ns
+            .fetch_add(trace.primary_lookup_ns, Ordering::Relaxed);
+        self.primary_generation_probes
+            .fetch_add(trace.primary_generation_probes, Ordering::Relaxed);
+        self.record_validation_ns
+            .fetch_add(trace.record_validation_ns, Ordering::Relaxed);
+        self.record_loading_ns
+            .fetch_add(trace.record_loading_ns, Ordering::Relaxed);
+        self.query_planning_ns
+            .fetch_add(trace.query_planning_ns, Ordering::Relaxed);
+        self.query_cursor_ns
+            .fetch_add(trace.query_cursor_ns, Ordering::Relaxed);
+        self.candidate_generation_ns
+            .fetch_add(trace.candidate_generation_ns, Ordering::Relaxed);
+        self.document_resolution_ns
+            .fetch_add(trace.document_resolution_ns, Ordering::Relaxed);
+        self.predicate_ns
+            .fetch_add(trace.predicate_ns, Ordering::Relaxed);
+        self.serialization_ns
+            .fetch_add(trace.serialization_ns, Ordering::Relaxed);
+        self.state_lock_wait_ns
+            .fetch_add(trace.state_lock_wait_ns, Ordering::Relaxed);
+        self.state_lock_hold_ns
+            .fetch_add(trace.state_lock_hold_ns, Ordering::Relaxed);
+        self.field_decode_ns
+            .fetch_add(trace.field_decode_ns, Ordering::Relaxed);
+        self.record_bytes_read
+            .fetch_add(trace.record_bytes_read, Ordering::Relaxed);
+        self.bytes_checksummed
+            .fetch_add(trace.bytes_checksummed, Ordering::Relaxed);
+        self.fields_decoded
+            .fetch_add(trace.fields_decoded, Ordering::Relaxed);
+    }
+
+    fn record_key_read(&self, trace: ReadPerformanceTrace) {
+        self.sampled_key_reads.fetch_add(1, Ordering::Relaxed);
+        self.record_common(trace);
+    }
+
+    fn record_query(&self, trace: ReadPerformanceTrace) {
+        self.sampled_queries.fetch_add(1, Ordering::Relaxed);
+        self.record_common(trace);
+    }
+
+    fn snapshot(&self, sample_rate: u64) -> EnginePerformanceSnapshot {
+        EnginePerformanceSnapshot {
+            sample_rate,
+            sampled_key_reads: self.sampled_key_reads.load(Ordering::Relaxed),
+            sampled_queries: self.sampled_queries.load(Ordering::Relaxed),
+            collection_lookup_ns: self.collection_lookup_ns.load(Ordering::Relaxed),
+            key_encoding_ns: self.key_encoding_ns.load(Ordering::Relaxed),
+            primary_lookup_ns: self.primary_lookup_ns.load(Ordering::Relaxed),
+            primary_generation_probes: self.primary_generation_probes.load(Ordering::Relaxed),
+            record_validation_ns: self.record_validation_ns.load(Ordering::Relaxed),
+            record_loading_ns: self.record_loading_ns.load(Ordering::Relaxed),
+            query_planning_ns: self.query_planning_ns.load(Ordering::Relaxed),
+            query_cursor_ns: self.query_cursor_ns.load(Ordering::Relaxed),
+            candidate_generation_ns: self.candidate_generation_ns.load(Ordering::Relaxed),
+            document_resolution_ns: self.document_resolution_ns.load(Ordering::Relaxed),
+            predicate_ns: self.predicate_ns.load(Ordering::Relaxed),
+            serialization_ns: self.serialization_ns.load(Ordering::Relaxed),
+            state_lock_wait_ns: self.state_lock_wait_ns.load(Ordering::Relaxed),
+            state_lock_hold_ns: self.state_lock_hold_ns.load(Ordering::Relaxed),
+            field_decode_ns: self.field_decode_ns.load(Ordering::Relaxed),
+            record_bytes_read: self.record_bytes_read.load(Ordering::Relaxed),
+            bytes_checksummed: self.bytes_checksummed.load(Ordering::Relaxed),
+            fields_decoded: self.fields_decoded.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1251,6 +1601,15 @@ impl CollectionStore {
         self.get_internal(key, projection, false)
     }
 
+    fn get_profiled(
+        &self,
+        key: &[u8],
+        projection: &[String],
+        trace: Option<&mut ReadPerformanceTrace>,
+    ) -> Result<Document, EngineError> {
+        self.get_internal_profiled(key, projection, false, trace)
+    }
+
     fn query(
         &self,
         expression: &Expression,
@@ -1259,18 +1618,22 @@ impl CollectionStore {
         cursor: Option<&str>,
         trusted_after_document_id: Option<u64>,
         predicate: Option<&dyn RowPredicate>,
+        timing_enabled: bool,
     ) -> Result<QueryResult, EngineError> {
         if self.secondary_quarantined.load(Ordering::Acquire) {
             return Err(EngineError::Equality(EqualityError::Corrupt(
                 "secondary indexes are quarantined",
             )));
         }
+        let planning_started = timing_enabled.then(Instant::now);
         let compiled = compile_expression(&self.descriptor, expression)?;
         if !expression_has_index_anchor(&compiled) || expression_has_negated_residual(&compiled) {
             return Err(EngineError::Schema(
                 "query requires a positive indexed equality or range anchor",
             ));
         }
+        let planning_ns = elapsed_optional_ns(planning_started);
+        let cursor_started = timing_enabled.then(Instant::now);
         let predicate_fingerprint = predicate.map(RowPredicate::fingerprint);
         let fingerprint = query_fingerprint(
             &self.descriptor,
@@ -1284,7 +1647,11 @@ impl CollectionStore {
             (None, Some(value)) => value,
             (None, None) => 0,
         };
+        let cursor_ns = elapsed_optional_ns(cursor_started);
+        let lock_wait_started = timing_enabled.then(Instant::now);
         let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let state_lock_wait_ns = elapsed_optional_ns(lock_wait_started);
+        let lock_hold_started = timing_enabled.then(Instant::now);
         let now = self.now_micros();
         let visible = self.visible_sequence.load(Ordering::Acquire);
         let durable = self.durable_sequence.load(Ordering::Acquire);
@@ -1311,8 +1678,13 @@ impl CollectionStore {
                 "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation -> projection"
             }
             .to_owned(),
+            planning_ns,
+            cursor_ns,
+            state_lock_wait_ns,
             ..QueryExplain::default()
         };
+        let mut read_trace = ReadPerformanceTrace::default();
+        let candidate_started = timing_enabled.then(Instant::now);
         let mut candidates = BTreeSet::new();
         for sealed in &state.sealed {
             let Some(index) = sealed.equality.as_ref() else {
@@ -1358,6 +1730,7 @@ impl CollectionStore {
             return Err(EngineError::ResourceExhausted);
         }
         explain.candidate_documents = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+        explain.candidate_generation_ns = elapsed_optional_ns(candidate_started);
 
         let mut documents = Vec::with_capacity(limit.min(candidates.len()));
         for document_id in candidates {
@@ -1367,20 +1740,40 @@ impl CollectionStore {
             if documents.len() == limit {
                 break;
             }
+            let resolution_started = timing_enabled.then(Instant::now);
             let entry = if let Some(entry) = state.current_documents.lookup(document_id)? {
+                explain.primary_generation_probes =
+                    explain.primary_generation_probes.saturating_add(1);
                 Some(ResolvedEntry::Mutable(entry))
             } else {
-                state.resolve_document_id(document_id)?
+                let (entry, probes) = state.resolve_document_id_counted(document_id)?;
+                explain.primary_generation_probes =
+                    explain.primary_generation_probes.saturating_add(probes);
+                entry
             };
+            explain.document_resolution_ns = explain
+                .document_resolution_ns
+                .saturating_add(elapsed_optional_ns(resolution_started));
             let Some(entry) = entry else {
                 continue;
             };
             explain.validated_documents = explain.validated_documents.saturating_add(1);
-            let view = state.record(entry)?;
+            let loading_started = timing_enabled.then(Instant::now);
+            let view = state.record_profiled(entry, &mut read_trace)?;
             let metadata = view.metadata();
-            if !record_visible(metadata, visible, now)
-                || !evaluate_record_expression(&compiled, view)?
-            {
+            explain.record_loading_ns = explain
+                .record_loading_ns
+                .saturating_add(elapsed_optional_ns(loading_started));
+            if !record_visible(metadata, visible, now) {
+                continue;
+            }
+            let predicate_started = timing_enabled.then(Instant::now);
+            let matches =
+                evaluate_record_expression(&compiled, view, &mut read_trace, timing_enabled)?;
+            if !matches {
+                explain.predicate_ns = explain
+                    .predicate_ns
+                    .saturating_add(elapsed_optional_ns(predicate_started));
                 continue;
             }
             if let Some(predicate) = predicate {
@@ -1393,12 +1786,28 @@ impl CollectionStore {
                 explain.custom_predicate_candidates =
                     explain.custom_predicate_candidates.saturating_add(1);
                 if !predicate.evaluate(view)? {
+                    explain.predicate_ns = explain
+                        .predicate_ns
+                        .saturating_add(elapsed_optional_ns(predicate_started));
                     continue;
                 }
                 explain.custom_predicate_matches =
                     explain.custom_predicate_matches.saturating_add(1);
             }
-            let json = record_json(&self.descriptor, view, projection)?;
+            explain.predicate_ns = explain
+                .predicate_ns
+                .saturating_add(elapsed_optional_ns(predicate_started));
+            let serialization_started = timing_enabled.then(Instant::now);
+            let json = record_json_profiled(
+                &self.descriptor,
+                view,
+                projection,
+                Some(&mut read_trace),
+                timing_enabled,
+            )?;
+            explain.serialization_ns = explain
+                .serialization_ns
+                .saturating_add(elapsed_optional_ns(serialization_started));
             documents.push(Document {
                 collection: self.descriptor.name.clone(),
                 json,
@@ -1418,6 +1827,11 @@ impl CollectionStore {
             .then(|| documents.last().map(|value| value.metadata.document_id))
             .flatten()
             .map(|document_id| encode_cursor(&self.descriptor, fingerprint, document_id));
+        explain.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
+        explain.field_decode_ns = read_trace.field_decode_ns;
+        explain.record_bytes_read = read_trace.record_bytes_read;
+        explain.bytes_checksummed = read_trace.bytes_checksummed;
+        explain.fields_decoded = read_trace.fields_decoded;
         Ok(QueryResult {
             documents,
             explain,
@@ -1431,9 +1845,45 @@ impl CollectionStore {
         projection: &[String],
         replaced: bool,
     ) -> Result<Document, EngineError> {
+        self.get_internal_profiled(key, projection, replaced, None)
+    }
+
+    fn get_internal_profiled(
+        &self,
+        key: &[u8],
+        projection: &[String],
+        replaced: bool,
+        mut trace: Option<&mut ReadPerformanceTrace>,
+    ) -> Result<Document, EngineError> {
+        let timing_enabled = trace.is_some();
+        let lock_wait_started = timing_enabled.then(Instant::now);
         let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
-        let entry = state.resolve(key)?.ok_or(EngineError::DocumentNotFound)?;
-        let metadata = state.metadata(entry)?;
+        let lock_hold_started = timing_enabled.then(Instant::now);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.state_lock_wait_ns = elapsed_optional_ns(lock_wait_started);
+        }
+        let lookup_started = timing_enabled.then(Instant::now);
+        let (entry, probes) = state.resolve_counted(key)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.primary_lookup_ns = elapsed_optional_ns(lookup_started);
+            trace.primary_generation_probes = probes;
+        }
+        let Some(entry) = entry else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
+            }
+            return Err(EngineError::DocumentNotFound);
+        };
+        let validation_started = timing_enabled.then(Instant::now);
+        let metadata_view = if let Some(trace) = trace.as_deref_mut() {
+            state.record_profiled(entry, trace)?
+        } else {
+            state.record(entry)?
+        };
+        let metadata = metadata_view.metadata();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.record_validation_ns = elapsed_optional_ns(validation_started);
+        }
         let visible = self.visible_sequence.load(Ordering::Acquire);
         if metadata.tombstone
             || metadata.commit_sequence > visible
@@ -1441,11 +1891,33 @@ impl CollectionStore {
                 .effective_expiration_utc_micros
                 .is_some_and(|expiration| self.now_micros() >= expiration)
         {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
+            }
             return Err(EngineError::DocumentNotFound);
         }
-        let view = state.record(entry)?;
+        let loading_started = timing_enabled.then(Instant::now);
+        let view = if let Some(trace) = trace.as_deref_mut() {
+            state.record_profiled(entry, trace)?
+        } else {
+            state.record(entry)?
+        };
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.record_loading_ns = elapsed_optional_ns(loading_started);
+        }
         let document_id = metadata.document_id;
-        let json = record_json(&self.descriptor, view, projection)?;
+        let serialization_started = timing_enabled.then(Instant::now);
+        let json = record_json_profiled(
+            &self.descriptor,
+            view,
+            projection,
+            trace.as_deref_mut(),
+            timing_enabled,
+        )?;
+        if let Some(trace) = trace {
+            trace.serialization_ns = elapsed_optional_ns(serialization_started);
+            trace.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
+        }
         Ok(Document {
             collection: self.descriptor.name.clone(),
             json,
@@ -2477,10 +2949,16 @@ impl CollectionStore {
 
 impl CollectionState {
     fn resolve(&self, key: &[u8]) -> Result<Option<ResolvedEntry>, EngineError> {
+        self.resolve_counted(key).map(|(entry, _)| entry)
+    }
+
+    fn resolve_counted(&self, key: &[u8]) -> Result<(Option<ResolvedEntry>, u64), EngineError> {
+        let mut probes = 1_u64;
         if let Some(entry) = self.primary.lookup(key)? {
-            return Ok(Some(ResolvedEntry::Mutable(entry)));
+            return Ok((Some(ResolvedEntry::Mutable(entry)), probes));
         }
         for (sealed_index, sealed) in self.sealed.iter().enumerate().rev() {
+            probes = probes.saturating_add(1);
             if let Some((document_id, tombstone)) = sealed.primary.lookup(key)? {
                 let reference = sealed
                     .documents
@@ -2493,14 +2971,17 @@ impl CollectionState {
                         "sealed tombstone mismatch",
                     )));
                 }
-                return Ok(Some(ResolvedEntry::Sealed {
-                    sealed_index,
-                    document_id,
-                    reference,
-                }));
+                return Ok((
+                    Some(ResolvedEntry::Sealed {
+                        sealed_index,
+                        document_id,
+                        reference,
+                    }),
+                    probes,
+                ));
             }
         }
-        Ok(None)
+        Ok((None, probes))
     }
 
     fn metadata(&self, entry: ResolvedEntry) -> Result<RecordMetadata, EngineError> {
@@ -2508,16 +2989,29 @@ impl CollectionState {
     }
 
     fn resolve_document_id(&self, document_id: u64) -> Result<Option<ResolvedEntry>, EngineError> {
+        self.resolve_document_id_counted(document_id)
+            .map(|(entry, _)| entry)
+    }
+
+    fn resolve_document_id_counted(
+        &self,
+        document_id: u64,
+    ) -> Result<(Option<ResolvedEntry>, u64), EngineError> {
+        let mut probes = 0_u64;
         for (sealed_index, sealed) in self.sealed.iter().enumerate().rev() {
+            probes = probes.saturating_add(1);
             if let Some(reference) = sealed.documents.get(document_id)? {
-                return Ok(Some(ResolvedEntry::Sealed {
-                    sealed_index,
-                    document_id,
-                    reference,
-                }));
+                return Ok((
+                    Some(ResolvedEntry::Sealed {
+                        sealed_index,
+                        document_id,
+                        reference,
+                    }),
+                    probes,
+                ));
             }
         }
-        Ok(None)
+        Ok((None, probes))
     }
 
     fn record(&self, entry: ResolvedEntry) -> Result<RecordView<'_>, EngineError> {
@@ -2561,6 +3055,23 @@ impl CollectionState {
                 Ok(view)
             }
         }
+    }
+
+    fn record_profiled(
+        &self,
+        entry: ResolvedEntry,
+        trace: &mut ReadPerformanceTrace,
+    ) -> Result<RecordView<'_>, EngineError> {
+        let view = self.record(entry)?;
+        let bytes = u64::try_from(view.bytes().len()).unwrap_or(u64::MAX);
+        trace.record_bytes_read = trace.record_bytes_read.saturating_add(bytes);
+        trace.bytes_checksummed = trace
+            .bytes_checksummed
+            .saturating_add(bytes.saturating_sub(RECORD_CHECKSUM_PAYLOAD_OFFSET));
+        trace.fields_decoded = trace
+            .fields_decoded
+            .saturating_add(u64::try_from(view.field_count()).unwrap_or(u64::MAX));
+        Ok(view)
     }
 }
 
@@ -3550,21 +4061,35 @@ fn evaluate_mutable_expression(
 fn evaluate_record_expression(
     expression: &CompiledExpression,
     record: RecordView<'_>,
+    trace: &mut ReadPerformanceTrace,
+    timing_enabled: bool,
 ) -> Result<bool, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => {
+            let decode_started = timing_enabled.then(Instant::now);
             let Some(field) = record.field(term.field_id)? else {
                 return Ok(false);
             };
-            equality_terms(term.field_id, field.value_type, field.decode()?)
+            let value = field.decode()?;
+            trace.field_decode_ns = trace
+                .field_decode_ns
+                .saturating_add(elapsed_optional_ns(decode_started));
+            trace.fields_decoded = trace.fields_decoded.saturating_add(1);
+            equality_terms(term.field_id, field.value_type, value)
                 .iter()
                 .any(|candidate| candidate == term)
         }
         CompiledExpression::Range(term) => {
+            let decode_started = timing_enabled.then(Instant::now);
             let Some(field) = record.field(term.field_id)? else {
                 return Ok(false);
             };
-            sortable_record_values(field.decode()?)?
+            let value = field.decode()?;
+            trace.field_decode_ns = trace
+                .field_decode_ns
+                .saturating_add(elapsed_optional_ns(decode_started));
+            trace.fields_decoded = trace.fields_decoded.saturating_add(1);
+            sortable_record_values(value)?
                 .iter()
                 .any(|key| range_key_matches(key, term))
         }
@@ -3574,21 +4099,21 @@ fn evaluate_record_expression(
             operator,
             value,
         } => {
+            let decode_started = timing_enabled.then(Instant::now);
             let Some(field) = record.field(*field_id)? else {
                 return Ok(false);
             };
-            evaluate_residual(
-                *field_id,
-                *value_type,
-                field.decode()?,
-                *operator,
-                value.clone(),
-            )?
+            let actual = field.decode()?;
+            trace.field_decode_ns = trace
+                .field_decode_ns
+                .saturating_add(elapsed_optional_ns(decode_started));
+            trace.fields_decoded = trace.fields_decoded.saturating_add(1);
+            evaluate_residual(*field_id, *value_type, actual, *operator, value.clone())?
         }
         CompiledExpression::And(children) => {
             let mut matches = true;
             for child in children {
-                if !evaluate_record_expression(child, record)? {
+                if !evaluate_record_expression(child, record, trace, timing_enabled)? {
                     matches = false;
                     break;
                 }
@@ -3598,14 +4123,16 @@ fn evaluate_record_expression(
         CompiledExpression::Or(children) => {
             let mut matches = false;
             for child in children {
-                if evaluate_record_expression(child, record)? {
+                if evaluate_record_expression(child, record, trace, timing_enabled)? {
                     matches = true;
                     break;
                 }
             }
             matches
         }
-        CompiledExpression::Not(child) => !evaluate_record_expression(child, record)?,
+        CompiledExpression::Not(child) => {
+            !evaluate_record_expression(child, record, trace, timing_enabled)?
+        }
     })
 }
 
@@ -3838,7 +4365,8 @@ fn json_array(field: &NormalizedField, values: &[Value]) -> Result<RecordValue, 
     })
 }
 
-fn encode_primary_key(
+/// Encodes a typed primary key using the collection's deterministic canonical key format.
+pub fn encode_primary_key(
     descriptor: &CollectionDescriptor,
     key: &PrimaryKey,
 ) -> Result<Vec<u8>, EngineError> {
@@ -3917,10 +4445,12 @@ fn expiration_from_ttl(now: i64, seconds: u64) -> Result<i64, EngineError> {
         .ok_or(EngineError::InvalidExpiration)
 }
 
-fn record_json(
+fn record_json_profiled(
     descriptor: &CollectionDescriptor,
     record: srotara_storage::RecordView<'_>,
     projection: &[String],
+    mut trace: Option<&mut ReadPerformanceTrace>,
+    timing_enabled: bool,
 ) -> Result<Vec<u8>, EngineError> {
     let selected = if projection.is_empty() {
         None
@@ -3957,13 +4487,28 @@ fn record_json(
         {
             continue;
         }
+        let decode_started = timing_enabled.then(Instant::now);
         let value = record
             .field(field.field_id)?
             .ok_or(EngineError::Schema("stored field missing"))?
             .decode()?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.field_decode_ns = trace
+                .field_decode_ns
+                .saturating_add(elapsed_optional_ns(decode_started));
+            trace.fields_decoded = trace.fields_decoded.saturating_add(1);
+        }
         object.insert(field.name.clone(), json_value(field, value)?);
     }
     serde_json::to_vec(&Value::Object(object)).map_err(|_| EngineError::Schema("JSON response"))
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn elapsed_optional_ns(started: Option<Instant>) -> u64 {
+    started.map_or(0, elapsed_ns)
 }
 
 fn json_value(field: &NormalizedField, value: RecordValue) -> Result<Value, EngineError> {

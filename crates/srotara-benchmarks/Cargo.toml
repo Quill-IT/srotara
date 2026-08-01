@@ -12,6 +12,8 @@ srotara-api.workspace = true
 srotara-catalog.workspace = true
 srotara-cluster.workspace = true
 srotara-functions.workspace = true
+srotara-engine.workspace = true
+srotara-query.workspace = true
 srotara-storage.workspace = true
 clap.workspace = true
 hdrhistogram.workspace = true
@@ -30,6 +32,10 @@ wat = "1.240.0"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+srotara-testkit.workspace = true
+serde_yaml.workspace = true
 
 [[bin]]
 name = "generate-dataset"
@@ -54,3 +60,11 @@ path = "src/bin/wasm_predicate_load.rs"
 [[bin]]
 name = "distributed-reduce-load"
 path = "src/bin/distributed_reduce_load.rs"
+
+[[bin]]
+name = "engine-hot-path-bench"
+path = "src/bin/engine_hot_path_bench.rs"
+
+[[bin]]
+name = "open-loop-load"
+path = "src/bin/open_loop_load.rs"

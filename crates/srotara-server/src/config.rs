@@ -50,6 +50,9 @@ pub struct ServerConfig {
     /// Optional static clustered-query topology. Omission preserves the single-server path.
     #[serde(default)]
     pub cluster: Option<ClusterConfig>,
+    /// Low-overhead performance attribution controls.
+    #[serde(default)]
+    pub performance: PerformanceConfig,
     /// Grace period for application-level shutdown work.
     pub shutdown_grace_ms: u64,
     /// Structured log configuration.
@@ -79,6 +82,23 @@ pub struct ClusterConfig {
     /// Per-partition query timeout.
     #[serde(default = "default_cluster_partition_timeout_ms")]
     pub partition_timeout_ms: u64,
+}
+
+/// Bounded, label-free performance attribution configuration.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceConfig {
+    /// Attribute one out of every N engine/dispatch operations; zero disables sampling.
+    #[serde(default = "default_performance_sample_rate")]
+    pub sample_rate: u64,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: default_performance_sample_rate(),
+        }
+    }
 }
 
 /// Bounded mutable storage sizes.
@@ -553,6 +573,12 @@ impl ServerConfig {
             1,
             300_000,
         )?;
+        validate_range(
+            "performance.sample_rate",
+            self.performance.sample_rate,
+            0,
+            1_000_000,
+        )?;
         if self.query.max_batch_parallelism > self.query.global_batch_parallelism {
             return Err(ConfigError::OutOfRange {
                 field: "query.max_batch_parallelism",
@@ -780,6 +806,10 @@ const fn default_compaction_cpu_yield_documents() -> usize {
     4_096
 }
 
+const fn default_performance_sample_rate() -> u64 {
+    1_024
+}
+
 const fn default_minimum_free_disk_bytes() -> u64 {
     1024 * 1024 * 1024
 }
@@ -864,6 +894,7 @@ mod tests {
             storage: StorageConfig::default(),
             query: QueryConfig::default(),
             cluster: None,
+            performance: PerformanceConfig::default(),
             shutdown_grace_ms: 5_000,
             log: LogConfig {
                 filter: "info".to_owned(),
@@ -878,6 +909,23 @@ mod tests {
     fn accepts_loopback_development_plaintext() {
         let config = valid().validate().expect("valid development configuration");
         assert!(config.listen.ip().is_loopback());
+    }
+
+    #[test]
+    fn validates_performance_sampling_bound_and_disabled_mode() {
+        let mut disabled = valid();
+        disabled.performance.sample_rate = 0;
+        disabled.validate().expect("disabled sampling is valid");
+
+        let mut excessive = valid();
+        excessive.performance.sample_rate = 1_000_001;
+        assert!(matches!(
+            excessive.validate(),
+            Err(ConfigError::OutOfRange {
+                field: "performance.sample_rate",
+                ..
+            })
+        ));
     }
 
     #[test]

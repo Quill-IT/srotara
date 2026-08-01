@@ -52,6 +52,13 @@ const REDIRECT_ENDPOINT_HEADER: &str = "x-srotara-redirect-endpoint";
 const PARTITION_ID_HEADER: &str = "x-srotara-partition-id";
 const TOPOLOGY_EPOCH_HEADER: &str = "x-srotara-topology-epoch";
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServiceLimits {
+    pub performance_sample_rate: u64,
+    pub max_bulk_items: usize,
+    pub max_bulk_bytes: usize,
+}
+
 /// Shared state for lifecycle and engine public services.
 #[derive(Clone, Debug)]
 pub struct ServiceState {
@@ -68,6 +75,11 @@ pub struct ServiceState {
     batch_queries_total: Arc<AtomicU64>,
     batch_query_failures_total: Arc<AtomicU64>,
     batch_queries_in_flight: Arc<AtomicU64>,
+    performance_sample_rate: u64,
+    dispatch_sequence: Arc<AtomicU64>,
+    sampled_dispatches: Arc<AtomicU64>,
+    dispatch_queue_ns: Arc<AtomicU64>,
+    dispatch_execution_ns: Arc<AtomicU64>,
     maintenance_permits: Arc<Semaphore>,
     maintenance_operations: Arc<Mutex<HashMap<String, api::StorageMaintenanceOperation>>>,
     max_bulk_items: usize,
@@ -100,7 +112,7 @@ impl ServiceState {
         query_config: QueryConfig,
         cluster_config: Option<ClusterConfig>,
         cluster_client_tls: Option<ClientTlsConfig>,
-        bulk_limits: (usize, usize),
+        limits: ServiceLimits,
     ) -> Self {
         let global_batch_parallelism = query_config.global_batch_parallelism;
         let cluster = cluster_config.map(|config| {
@@ -129,10 +141,15 @@ impl ServiceState {
             batch_queries_total: Arc::new(AtomicU64::new(0)),
             batch_query_failures_total: Arc::new(AtomicU64::new(0)),
             batch_queries_in_flight: Arc::new(AtomicU64::new(0)),
+            performance_sample_rate: limits.performance_sample_rate,
+            dispatch_sequence: Arc::new(AtomicU64::new(0)),
+            sampled_dispatches: Arc::new(AtomicU64::new(0)),
+            dispatch_queue_ns: Arc::new(AtomicU64::new(0)),
+            dispatch_execution_ns: Arc::new(AtomicU64::new(0)),
             maintenance_permits: Arc::new(Semaphore::new(1)),
             maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
-            max_bulk_items: bulk_limits.0,
-            max_bulk_bytes: bulk_limits.1,
+            max_bulk_items: limits.max_bulk_items,
+            max_bulk_bytes: limits.max_bulk_bytes,
             cluster,
         }
     }
@@ -195,17 +212,39 @@ impl ServiceState {
         F: FnOnce(&DocumentEngine) -> Result<T, EngineError> + Send + 'static,
     {
         let engine = Arc::clone(&self.document_engine);
-        let result = tokio::task::spawn_blocking(move || operation(&engine))
-            .await
-            .map_err(|_| {
-                typed_status(
-                    Code::Internal,
-                    api::ErrorCode::Internal,
-                    "document worker failed",
-                    request_id.to_owned(),
-                    false,
-                )
-            })?;
+        let sample = self.performance_sample_rate != 0
+            && self
+                .dispatch_sequence
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(self.performance_sample_rate);
+        let submitted = sample.then(Instant::now);
+        let result = tokio::task::spawn_blocking(move || {
+            let started = sample.then(Instant::now);
+            let queue_ns = started
+                .zip(submitted)
+                .map(|(started, submitted)| duration_ns(started.duration_since(submitted)));
+            let result = operation(&engine);
+            let execution_ns = started.map(|started| duration_ns(started.elapsed()));
+            (result, queue_ns, execution_ns)
+        })
+        .await
+        .map_err(|_| {
+            typed_status(
+                Code::Internal,
+                api::ErrorCode::Internal,
+                "document worker failed",
+                request_id.to_owned(),
+                false,
+            )
+        })?;
+        let (result, queue_ns, execution_ns) = result;
+        if let (Some(queue_ns), Some(execution_ns)) = (queue_ns, execution_ns) {
+            self.sampled_dispatches.fetch_add(1, Ordering::Relaxed);
+            self.dispatch_queue_ns
+                .fetch_add(queue_ns, Ordering::Relaxed);
+            self.dispatch_execution_ns
+                .fetch_add(execution_ns, Ordering::Relaxed);
+        }
         result.map_err(|error| engine_status(error, request_id))
     }
 
@@ -1153,6 +1192,7 @@ impl CollectionService for ServiceState {
         let status = self
             .catalog_call(&request_id, Catalog::storage_status)
             .await?;
+        let performance = self.document_engine.performance_snapshot();
         Ok(self.response(
             api::StorageStatus {
                 catalog_generation: status.catalog_generation,
@@ -1167,6 +1207,32 @@ impl CollectionService for ServiceState {
                 batch_queries_total: self.batch_queries_total.load(Ordering::Relaxed),
                 batch_query_failures_total: self.batch_query_failures_total.load(Ordering::Relaxed),
                 batch_queries_in_flight: self.batch_queries_in_flight.load(Ordering::Relaxed),
+                engine_performance: Some(api::EnginePerformanceMetrics {
+                    sample_rate: performance.sample_rate,
+                    sampled_key_reads: performance.sampled_key_reads,
+                    sampled_queries: performance.sampled_queries,
+                    collection_lookup_ns: performance.collection_lookup_ns,
+                    key_encoding_ns: performance.key_encoding_ns,
+                    primary_lookup_ns: performance.primary_lookup_ns,
+                    primary_generation_probes: performance.primary_generation_probes,
+                    record_validation_ns: performance.record_validation_ns,
+                    record_loading_ns: performance.record_loading_ns,
+                    query_planning_ns: performance.query_planning_ns,
+                    query_cursor_ns: performance.query_cursor_ns,
+                    candidate_generation_ns: performance.candidate_generation_ns,
+                    document_resolution_ns: performance.document_resolution_ns,
+                    predicate_ns: performance.predicate_ns,
+                    serialization_ns: performance.serialization_ns,
+                    sampled_dispatches: self.sampled_dispatches.load(Ordering::Relaxed),
+                    dispatch_queue_ns: self.dispatch_queue_ns.load(Ordering::Relaxed),
+                    dispatch_execution_ns: self.dispatch_execution_ns.load(Ordering::Relaxed),
+                    state_lock_wait_ns: performance.state_lock_wait_ns,
+                    state_lock_hold_ns: performance.state_lock_hold_ns,
+                    field_decode_ns: performance.field_decode_ns,
+                    record_bytes_read: performance.record_bytes_read,
+                    bytes_checksummed: performance.bytes_checksummed,
+                    fields_decoded: performance.fields_decoded,
+                }),
             },
             &request_id,
         ))
@@ -2040,21 +2106,23 @@ fn execute_prepared_query_after(
             predicate.as_ref().map(|value| value as &dyn RowPredicate),
         )
     } else if let Some(predicate) = predicate.as_ref() {
-        engine.query_page_with_predicate(
+        engine.query_page_with_predicate_and_timing(
             &query.collection,
             &query.expression,
             &query.projection,
             query.limit,
             query.cursor.as_deref(),
             predicate,
+            query.include_explain,
         )
     } else {
-        engine.query_page(
+        engine.query_page_with_timing(
             &query.collection,
             &query.expression,
             &query.projection,
             query.limit,
             query.cursor.as_deref(),
+            query.include_explain,
         )
     }
 }
@@ -2718,7 +2786,25 @@ fn api_query_explain(explain: srotara_engine::QueryExplain) -> api::QueryExplain
         partitions_completed: 1,
         coordinator_rows_buffered: 0,
         coordinator_bytes_received: 0,
+        planning_ns: explain.planning_ns,
+        cursor_ns: explain.cursor_ns,
+        candidate_generation_ns: explain.candidate_generation_ns,
+        document_resolution_ns: explain.document_resolution_ns,
+        record_loading_ns: explain.record_loading_ns,
+        predicate_ns: explain.predicate_ns,
+        serialization_ns: explain.serialization_ns,
+        primary_generation_probes: explain.primary_generation_probes,
+        state_lock_wait_ns: explain.state_lock_wait_ns,
+        state_lock_hold_ns: explain.state_lock_hold_ns,
+        field_decode_ns: explain.field_decode_ns,
+        record_bytes_read: explain.record_bytes_read,
+        bytes_checksummed: explain.bytes_checksummed,
+        fields_decoded: explain.fields_decoded,
     }
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn validate_batch_request(

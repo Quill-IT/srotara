@@ -1,0 +1,15 @@
+contract_version: 1
+product: dragonfly
+exact_version: 1.39.0
+image_reference_with_sha256_digest: docker.io/dragonflydb/dragonfly@sha256:REPLACE
+source_urls:
+  - https://www.dragonflydb.io/docs/getting-started/docker
+  - https://github.com/dragonflydb/dragonfly/releases/tag/v1.39.0
+resource_profile: linux-2cpu-8gb
+server_configuration:
+  command: [--logtostderr]
+  persistence_mode: disabled_for_matched_non_durable_key_read
+  durability_mode: none
+client_and_protocol: redis_resp3
+unsupported_workload_notes:
+  - Srotara indexed-document queries require an indexed-document peer, not plain Redis GET.

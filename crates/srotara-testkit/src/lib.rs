@@ -51,6 +51,8 @@ pub struct TestServerOptions {
     pub minimum_free_disk_bytes: u64,
     /// Additional protected emergency reserve.
     pub emergency_reserve_bytes: u64,
+    /// Attribute every N engine and dispatch operations; zero disables sampling.
+    pub performance_sample_rate: u64,
     /// Unique logical node identity.
     pub node_id: String,
     /// Bootstrap collections reconciled before readiness.
@@ -93,6 +95,7 @@ impl Default for TestServerOptions {
             compaction_cpu_yield_documents: 4_096,
             minimum_free_disk_bytes: 0,
             emergency_reserve_bytes: 0,
+            performance_sample_rate: 1_024,
             node_id: format!("test-node-{}", Uuid::new_v4()),
             collections: Vec::new(),
             environment: BTreeMap::new(),
@@ -109,6 +112,7 @@ struct TestConfig<'a> {
     data_dir: &'a Path,
     grpc: GrpcConfig<'a>,
     storage: StorageConfig,
+    performance: PerformanceConfig,
     shutdown_grace_ms: u64,
     log: LogConfig<'a>,
     ready_file: &'a Path,
@@ -144,6 +148,11 @@ struct StorageConfig {
     compaction_cpu_yield_documents: usize,
     minimum_free_disk_bytes: u64,
     emergency_reserve_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct PerformanceConfig {
+    sample_rate: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -461,6 +470,9 @@ pub fn write_config(
             compaction_cpu_yield_documents: options.compaction_cpu_yield_documents,
             minimum_free_disk_bytes: options.minimum_free_disk_bytes,
             emergency_reserve_bytes: options.emergency_reserve_bytes,
+        },
+        performance: PerformanceConfig {
+            sample_rate: options.performance_sample_rate,
         },
         shutdown_grace_ms: 5_000,
         log: LogConfig {

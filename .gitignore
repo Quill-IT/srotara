@@ -15,4 +15,5 @@ __pycache__/
 /artifacts/
 /benchmark-results/*.json
 !/benchmark-results/schema.json
+!/benchmark-results/schema-v2.json
 !/benchmark-results/phase-*.json

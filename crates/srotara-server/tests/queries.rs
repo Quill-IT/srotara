@@ -213,6 +213,7 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
         collections: vec![definition()],
         recovery_log_bytes: 64 * 1024,
         primary_delta_bytes: 64 * 1024,
+        performance_sample_rate: 1,
         ..TestServerOptions::default()
     };
     let server = TestServer::start(options.clone()).await.expect("start");
@@ -270,6 +271,22 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     server.shutdown().await.expect("shutdown");
 
     let server = TestServer::start(options.clone()).await.expect("restart");
+    let mut reads = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("reads");
+    reads
+        .get_document(api::GetDocumentRequest {
+            collection: "Searchable".to_owned(),
+            key: Some(api::PrimaryKey {
+                value: Some(api::primary_key::Value::StringValue(
+                    "record-0001".to_owned(),
+                )),
+            }),
+            fields: vec!["category".to_owned()],
+            include_metadata: false,
+        })
+        .await
+        .expect("profiled key read");
     let mut queries = QueryServiceClient::connect(server.endpoint())
         .await
         .expect("queries");
@@ -286,6 +303,15 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     let explain = result.explain.expect("explain");
     assert!(explain.immutable_posting_lookups >= 2);
     assert_eq!(explain.returned_documents, 148);
+    assert!(explain.primary_generation_probes >= explain.validated_documents);
+    assert!(explain.candidate_generation_ns > 0);
+    assert!(explain.record_loading_ns > 0);
+    assert!(explain.serialization_ns > 0);
+    assert!(explain.state_lock_hold_ns > 0);
+    assert!(explain.field_decode_ns > 0);
+    assert!(explain.record_bytes_read > 0);
+    assert!(explain.bytes_checksummed > 0);
+    assert!(explain.fields_decoded > 0);
 
     let boolean = execute(
         &mut queries,
@@ -309,6 +335,28 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     )
     .await;
     assert_eq!(nulls.documents.len(), 99);
+    let mut collections = CollectionServiceClient::connect(server.endpoint())
+        .await
+        .expect("collections");
+    let performance = collections
+        .get_storage_status(api::GetStorageStatusRequest {})
+        .await
+        .expect("storage status")
+        .into_inner()
+        .engine_performance
+        .expect("engine performance");
+    assert_eq!(performance.sample_rate, 1);
+    assert!(performance.sampled_key_reads >= 1);
+    assert!(performance.sampled_queries >= 3);
+    assert!(performance.primary_generation_probes > 0);
+    assert!(performance.serialization_ns > 0);
+    assert!(performance.state_lock_hold_ns > 0);
+    assert!(performance.field_decode_ns > 0);
+    assert!(performance.record_bytes_read > 0);
+    assert!(performance.bytes_checksummed > 0);
+    assert!(performance.fields_decoded > 0);
+    assert!(performance.sampled_dispatches > 0);
+    assert!(performance.dispatch_execution_ns > 0);
     server.shutdown().await.expect("shutdown");
 }
 

@@ -94,6 +94,22 @@ jobs:
           cmp artifacts/datasets/first.jsonl artifacts/datasets/second.jsonl
           cmp artifacts/datasets/first.manifest.json artifacts/datasets/second.manifest.json
           python -m json.tool benchmark-results/schema.json > /dev/null
+          python -m json.tool benchmark-results/schema-v2.json > /dev/null
+          bash -n scripts/phase0/profile-linux.sh
+          bash -n scripts/phase0/run-peer-container.sh
+
+      - name: Phase 0 engine hot-path benchmark smoke
+        run: |
+          cargo run --locked -p srotara-benchmarks --bin engine-hot-path-bench -- \
+            --records 1000 \
+            --iterations 100 \
+            --generation-bytes 65536 \
+            --output artifacts/phase0-engine-hot-path-smoke.json
+
+      - name: Phase 0 real-server open-loop smoke
+        run: |
+          cargo build --locked -p srotara-server --bin srotara-server
+          cargo test --locked -p srotara-benchmarks --test open_loop -- --test-threads=1
 
       - name: Upload SBOM and validation evidence
         if: always()
@@ -103,6 +119,7 @@ jobs:
           path: |
             artifacts/sbom
             artifacts/datasets/*.manifest.json
+            artifacts/phase0-engine-hot-path-smoke.json
           if-no-files-found: error
           retention-days: 30
 
@@ -297,6 +314,13 @@ jobs:
             --churn-operations 25 `
             --reader-operations 250 `
             --output artifacts/phase1-catalog-baseline.json
+
+      - name: Phase 0 instrumentation and benchmark binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p srotara-benchmarks `
+            --bin engine-hot-path-bench `
+            --bin open-loop-load
 
       - name: Phase 2 public-gRPC document load gate
         shell: pwsh

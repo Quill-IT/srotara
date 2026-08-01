@@ -21,6 +21,8 @@ storage:
   compaction_cpu_yield_documents: 4096
   minimum_free_disk_bytes: 0
   emergency_reserve_bytes: 0
+performance:
+  sample_rate: 1
 shutdown_grace_ms: 5000
 log:
   filter: info

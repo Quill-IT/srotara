@@ -341,6 +341,34 @@ message StorageStatus {
   uint64 batch_queries_total = 10;
   uint64 batch_query_failures_total = 11;
   uint64 batch_queries_in_flight = 12;
+  EnginePerformanceMetrics engine_performance = 13;
+}
+
+message EnginePerformanceMetrics {
+  uint64 sample_rate = 1;
+  uint64 sampled_key_reads = 2;
+  uint64 sampled_queries = 3;
+  uint64 collection_lookup_ns = 4;
+  uint64 key_encoding_ns = 5;
+  uint64 primary_lookup_ns = 6;
+  uint64 primary_generation_probes = 7;
+  uint64 record_validation_ns = 8;
+  uint64 record_loading_ns = 9;
+  uint64 query_planning_ns = 10;
+  uint64 query_cursor_ns = 11;
+  uint64 candidate_generation_ns = 12;
+  uint64 document_resolution_ns = 13;
+  uint64 predicate_ns = 14;
+  uint64 serialization_ns = 15;
+  uint64 sampled_dispatches = 16;
+  uint64 dispatch_queue_ns = 17;
+  uint64 dispatch_execution_ns = 18;
+  uint64 state_lock_wait_ns = 19;
+  uint64 state_lock_hold_ns = 20;
+  uint64 field_decode_ns = 21;
+  uint64 record_bytes_read = 22;
+  uint64 bytes_checksummed = 23;
+  uint64 fields_decoded = 24;
 }
 
 enum NullValue {
@@ -719,6 +747,20 @@ message QueryExplain {
   uint32 partitions_completed = 11;
   uint64 coordinator_rows_buffered = 12;
   uint64 coordinator_bytes_received = 13;
+  uint64 planning_ns = 14;
+  uint64 cursor_ns = 15;
+  uint64 candidate_generation_ns = 16;
+  uint64 document_resolution_ns = 17;
+  uint64 record_loading_ns = 18;
+  uint64 predicate_ns = 19;
+  uint64 serialization_ns = 20;
+  uint64 primary_generation_probes = 21;
+  uint64 state_lock_wait_ns = 22;
+  uint64 state_lock_hold_ns = 23;
+  uint64 field_decode_ns = 24;
+  uint64 record_bytes_read = 25;
+  uint64 bytes_checksummed = 26;
+  uint64 fields_decoded = 27;
 }
 
 message FunctionField {
