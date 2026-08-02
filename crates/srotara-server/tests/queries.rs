@@ -184,6 +184,7 @@ async fn execute(
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("query")
@@ -206,6 +207,7 @@ fn ids(response: &api::QueryResponse) -> BTreeSet<String> {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     let data = tempdir().expect("persistent data");
     let options = TestServerOptions {
@@ -284,6 +286,7 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
             }),
             fields: vec!["category".to_owned()],
             include_metadata: false,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("profiled key read");
@@ -306,6 +309,35 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     assert!(explain.primary_generation_probes >= explain.validated_documents);
     assert!(explain.candidate_generation_ns > 0);
     assert!(explain.record_loading_ns > 0);
+
+    let typed = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(even.clone()),
+            fields: vec!["category".to_owned()],
+            limit: 1_000,
+            explain: false,
+            cursor: String::new(),
+            custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Typed.into(),
+        })
+        .await
+        .expect("typed query")
+        .into_inner();
+    assert!(typed.documents.is_empty());
+    assert_eq!(typed.typed_documents.len(), 148);
+    assert!(typed.typed_documents.iter().all(|document| {
+        document
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<BTreeSet<_>>()
+            == BTreeSet::from(["category", "id"])
+    }));
     assert!(explain.serialization_ns > 0);
     assert!(explain.state_lock_hold_ns > 0);
     assert!(explain.field_decode_ns > 0);
@@ -459,6 +491,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("indexed NaN");
@@ -540,6 +573,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("unanchored residual");
@@ -566,6 +600,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
                 consistency: 0,
                 partial_result_policy: 0,
                 topology_epoch: 0,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect("page")
@@ -591,6 +626,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("first page")
@@ -611,6 +647,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("tampered cursor");
@@ -632,6 +669,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("cross-query cursor");
@@ -673,6 +711,7 @@ async fn real_server_ranges_residual_pagination_cursor_integrity_and_ttl_cleanup
             }),
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("expired document is logically absent");
@@ -775,6 +814,7 @@ async fn corrupt_sealed_dictionary_quarantines_collection_fail_closed() {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("quarantined collection");
@@ -867,6 +907,7 @@ async fn corrupt_sealed_range_quarantines_only_affected_collection() {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("quarantined range collection");

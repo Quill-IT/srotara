@@ -133,6 +133,7 @@ async fn query_count(server: &TestServer, group: &str) -> usize {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("query")
@@ -274,6 +275,7 @@ async fn public_maintenance_compacts_rebuilds_and_restarts_without_query_drift()
                 key: Some(key(0)),
                 fields: Vec::new(),
                 include_metadata: true,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect("restart primary get")
@@ -363,6 +365,7 @@ async fn corrupt_secondary_is_quarantined_while_primary_reads_and_online_rebuild
                 key: Some(key(42)),
                 fields: Vec::new(),
                 include_metadata: true,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect("primary remains readable")
@@ -388,6 +391,7 @@ async fn corrupt_secondary_is_quarantined_while_primary_reads_and_online_rebuild
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("secondary query fails closed");
@@ -588,6 +592,7 @@ async fn disk_headroom_enters_read_only_keeps_reads_and_recovers_after_restart()
             key: Some(key(1)),
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("primary read remains available");

@@ -439,6 +439,12 @@ message TypedDocument {
   repeated TypedField fields = 1;
 }
 
+enum DocumentResponseFormat {
+  DOCUMENT_RESPONSE_FORMAT_UNSPECIFIED = 0;
+  DOCUMENT_RESPONSE_FORMAT_JSON = 1;
+  DOCUMENT_RESPONSE_FORMAT_TYPED = 2;
+}
+
 message DocumentInput {
   oneof representation {
     bytes json = 1;
@@ -489,6 +495,7 @@ message DocumentResponse {
   bytes document_json = 2;
   DocumentMetadata metadata = 3;
   string request_id = 4;
+  TypedDocument typed_document = 5;
 }
 
 message PutDocumentResult {
@@ -502,6 +509,7 @@ message GetDocumentRequest {
   PrimaryKey key = 2;
   repeated string fields = 3;
   bool include_metadata = 4;
+  DocumentResponseFormat response_format = 5;
 }
 
 message BatchGetDocumentItem {
@@ -514,6 +522,7 @@ message BatchGetDocumentsRequest {
   repeated BatchGetDocumentItem items = 2;
   repeated string fields = 3;
   bool include_metadata = 4;
+  DocumentResponseFormat response_format = 5;
 }
 
 message BatchGetDocumentResult {
@@ -550,6 +559,7 @@ message ExecuteQueryRequest {
   ConsistencyLevel consistency = 9;
   PartialResultPolicy partial_result_policy = 10;
   uint64 topology_epoch = 11;
+  DocumentResponseFormat response_format = 12;
 }
 
 enum ConsistencyLevel {
@@ -582,6 +592,7 @@ message QueryResponse {
   string request_id = 3;
   string next_cursor = 4;
   DistributedQueryMetadata distributed = 5;
+  repeated TypedDocument typed_documents = 6;
 }
 
 message PartitionError {
@@ -642,6 +653,7 @@ message PartitionDocument {
   uint32 partition_id = 1;
   uint64 document_id = 2;
   bytes document_json = 3;
+  TypedDocument typed_document = 4;
 }
 
 message PartitionQueryResponse {

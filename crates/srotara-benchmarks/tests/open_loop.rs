@@ -18,7 +18,7 @@ fn phase0_contract_artifacts_parse() {
         fs::read(root.join("benchmarks/phase0/workloads.yaml")).expect("workload manifest");
     let peer =
         fs::read(root.join("benchmarks/phase0/peer-run.example.yaml")).expect("peer manifest");
-    let schema = fs::read(root.join("benchmark-results/schema-v2.json")).expect("result schema");
+    let schema = fs::read(root.join("benchmark-results/schema-v3.json")).expect("result schema");
     let _: serde_yaml::Value = serde_yaml::from_slice(&workloads).expect("workload YAML");
     let _: serde_yaml::Value = serde_yaml::from_slice(&peer).expect("peer YAML");
     let _: Value = serde_json::from_slice(&schema).expect("schema JSON");
@@ -68,10 +68,40 @@ fn definition() -> CollectionDefinition {
     }
 }
 
+fn int64_definition() -> CollectionDefinition {
+    CollectionDefinition {
+        name: "OpenLoopInt64".to_owned(),
+        schema_version: 1,
+        expiration: ExpirationPolicy::default(),
+        fields: vec![
+            FieldDefinition {
+                name: "id".to_owned(),
+                value_type: ValueType::Int64,
+                cardinality: Cardinality::Scalar,
+                key: true,
+                index: None,
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+            FieldDefinition {
+                name: "category".to_owned(),
+                value_type: ValueType::String,
+                cardinality: Cardinality::Scalar,
+                key: false,
+                index: None,
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+        ],
+    }
+}
+
 #[tokio::test]
-async fn open_loop_binary_drives_a_real_server_and_writes_schema_v2() {
+async fn open_loop_binary_drives_a_real_server_and_writes_schema_v3() {
     let server = TestServer::start(TestServerOptions {
-        collections: vec![definition()],
+        collections: vec![definition(), int64_definition()],
         performance_sample_rate: 1,
         ..TestServerOptions::default()
     })
@@ -98,6 +128,22 @@ async fn open_loop_binary_drives_a_real_server_and_writes_schema_v2() {
             })
             .await
             .expect("put document");
+        documents
+            .put_document(api::PutDocumentRequest {
+                collection: "OpenLoopInt64".to_owned(),
+                document: Some(api::DocumentInput {
+                    representation: Some(api::document_input::Representation::Json(
+                        serde_json::to_vec(&serde_json::json!({
+                            "id": index + 1,
+                            "category": format!("group-{:04}", index % 10),
+                        }))
+                        .expect("INT64 document JSON"),
+                    )),
+                }),
+                expiration: None,
+            })
+            .await
+            .expect("put INT64 document");
     }
 
     let artifacts = tempdir().expect("artifacts");
@@ -139,7 +185,11 @@ async fn open_loop_binary_drives_a_real_server_and_writes_schema_v2() {
     assert!(status.success());
     let report: Value =
         serde_json::from_slice(&fs::read(output).expect("result file")).expect("result JSON");
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["benchmark"], "phase0-load-single-node");
+    assert_eq!(report["workload"]["load_model"], "open-loop");
+    assert_eq!(report["workload"]["channels"], 1);
+    assert_eq!(report["workload"]["key_type"], "string");
     assert_eq!(report["result"]["offered"], 100);
     assert_eq!(report["result"]["completed"], 100);
     assert_eq!(report["result"]["errors"], 0);
@@ -191,5 +241,61 @@ async fn open_loop_binary_drives_a_real_server_and_writes_schema_v2() {
         assert_eq!(report["result"]["errors"], 0);
         assert_eq!(report["result"]["rejected_arrivals"], 0);
     }
+
+    let output = artifacts.path().join("open-loop-int64.json");
+    let status = Command::new(env!("CARGO_BIN_EXE_open-loop-load"))
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--collection",
+            "OpenLoopInt64",
+            "--operation",
+            "key-hit",
+            "--load-model",
+            "closed-loop",
+            "--duration-seconds",
+            "1",
+            "--warmup-seconds",
+            "0",
+            "--workers",
+            "4",
+            "--channels",
+            "2",
+            "--queue-per-worker",
+            "8",
+            "--records",
+            "100",
+            "--key-type",
+            "int64",
+            "--int64-key-start",
+            "1",
+            "--fields",
+            "id",
+            "--resource-profile",
+            "linux-2cpu-8gb",
+            "--server-commit",
+            "integration-test",
+            "--output",
+            output.to_str().expect("UTF-8 INT64 output path"),
+        ])
+        .status()
+        .await
+        .expect("run INT64 workload");
+    assert!(status.success(), "INT64 workload process failed");
+    let report: Value = serde_json::from_slice(&fs::read(output).expect("INT64 result file"))
+        .expect("INT64 result JSON");
+    assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["workload"]["load_model"], "closed-loop");
+    assert!(report["workload"]["target_rps"].is_null());
+    assert_eq!(report["workload"]["channels"], 2);
+    assert_eq!(report["workload"]["key_type"], "int64");
+    assert_eq!(report["workload"]["int64_key_start"], 1);
+    assert_eq!(report["workload"]["projection_fields"][0], "id");
+    assert!(
+        report["result"]["completed"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+    );
+    assert_eq!(report["result"]["errors"], 0);
     server.shutdown().await.expect("shutdown");
 }

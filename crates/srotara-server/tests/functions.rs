@@ -265,6 +265,7 @@ async fn query(server: &TestServer) -> api::QueryResponse {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("custom query")

@@ -77,6 +77,7 @@ fn query(expression: api::QueryExpression, limit: u32, cursor: String) -> api::E
         consistency: api::ConsistencyLevel::Primary as i32,
         partial_result_policy: api::PartialResultPolicy::RequireComplete as i32,
         topology_epoch: 1,
+        response_format: api::DocumentResponseFormat::Json.into(),
     }
 }
 
@@ -194,6 +195,7 @@ async fn three_process_topology_scatter_reduce_pruning_cursor_and_partial_failur
             }),
             fields: Vec::new(),
             include_metadata: false,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect_err("wrong owner redirects");

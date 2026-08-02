@@ -383,6 +383,7 @@ Value =
 | API-006 | P0 | Graceful shutdown must stop admission, drain bounded inflight work, attempt a bounded background flush/seal, close listeners, and release mappings/files. | Integration tests restart immediately without orphan processes or stale data-directory locks. |
 | API-007 | P0 | One process must hold an exclusive lock for each data directory. | A second process fails safely before mapping or changing files. |
 | API-008 | P0 | Development mode may allow plaintext only on loopback; production-profile remote listeners must require the separately specified authentication/TLS policy. | Unsafe remote defaults cannot be enabled accidentally by omitting configuration. |
+| API-009 | P0 | Document key, batch-key, single-query, and correlated batch-query reads must support an explicit typed Protobuf response format; unspecified requests retain the version-1 JSON response for compatibility. | Typed responses preserve every scalar/array type, contain no JSON payload, honor metadata omission, and return the same logical projection, ordering, cursor, and errors as JSON responses. |
 
 ## 9. Document requirements
 

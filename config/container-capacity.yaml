@@ -1,0 +1,58 @@
+config_version: 1
+mode: development
+node_id: container-capacity
+data_dir: /var/lib/srotara/data
+grpc:
+  listen: 127.0.0.1:17777
+  max_decoding_message_bytes: 8388608
+  max_encoding_message_bytes: 16777216
+  max_concurrent_requests: 2048
+  request_timeout_ms: 300000
+  tls:
+    enabled: false
+storage:
+  recovery_log_bytes: 268435456
+  primary_delta_bytes: 268435456
+  flush_interval_ms: 50
+  compaction_generation_trigger: 64
+  compaction_max_input_bytes: 17179869184
+  compaction_memory_budget_bytes: 268435456
+  compaction_io_bytes_per_second: 0
+  compaction_cpu_yield_documents: 4096
+  minimum_free_disk_bytes: 0
+  emergency_reserve_bytes: 0
+shutdown_grace_ms: 30000
+log:
+  filter: warn
+  json: true
+ready_file: /var/lib/srotara/ready.json
+collections:
+  - name: CacheComparison
+    schema_version: 1
+    fields:
+      - name: id
+        value_type: STRING
+        cardinality: SCALAR
+        key: true
+        nullable: false
+      - name: category
+        value_type: STRING
+        cardinality: SCALAR
+        key: false
+        nullable: false
+        index:
+          type: STRING
+      - name: score
+        value_type: INT64
+        cardinality: SCALAR
+        key: false
+        nullable: false
+        index:
+          type: NUMERIC
+      - name: created
+        value_type: TIMESTAMP
+        cardinality: SCALAR
+        key: false
+        nullable: false
+        index:
+          type: TIMESTAMP

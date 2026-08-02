@@ -155,12 +155,13 @@ async fn client(server: &TestServer) -> DocumentServiceClient<tonic::transport::
 
 #[tokio::test]
 async fn typed_grpc_documents_support_non_string_keys_and_arrays() {
-    let server = TestServer::start(TestServerOptions {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
         collections: vec![typed_definition()],
         ..TestServerOptions::default()
-    })
-    .await
-    .expect("start");
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
     let mut documents = client(&server).await;
     let typed = api::TypedDocument {
         fields: vec![
@@ -198,6 +199,7 @@ async fn typed_grpc_documents_support_non_string_keys_and_arrays() {
             }),
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("typed get")
@@ -207,7 +209,114 @@ async fn typed_grpc_documents_support_non_string_keys_and_arrays() {
         json,
         serde_json::json!({"id": 42, "labels": ["alpha", "beta"]})
     );
+    let typed = documents
+        .get_document(api::GetDocumentRequest {
+            collection: "TypedDocuments".to_owned(),
+            key: Some(api::PrimaryKey {
+                value: Some(api::primary_key::Value::Int64Value(42)),
+            }),
+            fields: vec!["labels".to_owned()],
+            include_metadata: false,
+            response_format: api::DocumentResponseFormat::Typed.into(),
+        })
+        .await
+        .expect("typed response")
+        .into_inner();
+    assert!(typed.document_json.is_empty());
+    assert!(typed.metadata.is_none());
+    let fields = typed.typed_document.expect("typed document").fields;
+    assert_eq!(fields.len(), 2, "projection includes the primary key");
+    assert!(matches!(
+        fields[0]
+            .value
+            .as_ref()
+            .and_then(|value| value.kind.as_ref()),
+        Some(api::field_value::Kind::Int64Value(42))
+    ));
+    assert!(matches!(
+        fields[1].value.as_ref().and_then(|value| value.kind.as_ref()),
+        Some(api::field_value::Kind::StringArray(values))
+            if values.values == ["alpha", "beta"]
+    ));
+
+    let batch = documents
+        .batch_get_documents(api::BatchGetDocumentsRequest {
+            collection: "TypedDocuments".to_owned(),
+            items: vec![
+                api::BatchGetDocumentItem {
+                    item_id: "hit".to_owned(),
+                    key: Some(api::PrimaryKey {
+                        value: Some(api::primary_key::Value::Int64Value(42)),
+                    }),
+                },
+                api::BatchGetDocumentItem {
+                    item_id: "miss".to_owned(),
+                    key: Some(api::PrimaryKey {
+                        value: Some(api::primary_key::Value::Int64Value(404)),
+                    }),
+                },
+            ],
+            fields: vec!["labels".to_owned()],
+            include_metadata: false,
+            response_format: api::DocumentResponseFormat::Typed.into(),
+        })
+        .await
+        .expect("typed batch")
+        .into_inner();
+    let hit = batch.results[0].document.as_ref().expect("batch hit");
+    assert!(hit.document_json.is_empty());
+    assert!(hit.metadata.is_none());
+    assert!(
+        hit.request_id.is_empty(),
+        "outer request ID is not repeated"
+    );
+    assert!(hit.typed_document.is_some());
+    assert_eq!(
+        batch.results[1].error.as_ref().expect("batch miss").code,
+        api::ErrorCode::DocumentNotFound as i32
+    );
+    assert_eq!(
+        documents
+            .get_document(api::GetDocumentRequest {
+                collection: "TypedDocuments".to_owned(),
+                key: Some(api::PrimaryKey {
+                    value: Some(api::primary_key::Value::Int64Value(42)),
+                }),
+                fields: Vec::new(),
+                include_metadata: false,
+                response_format: 99,
+            })
+            .await
+            .expect_err("invalid response format")
+            .code(),
+        Code::InvalidArgument
+    );
     server.shutdown().await.expect("shutdown");
+
+    let restarted = TestServer::start(options).await.expect("restart");
+    let mut documents = client(&restarted).await;
+    let recovered = documents
+        .get_document(api::GetDocumentRequest {
+            collection: "TypedDocuments".to_owned(),
+            key: Some(api::PrimaryKey {
+                value: Some(api::primary_key::Value::Int64Value(42)),
+            }),
+            fields: Vec::new(),
+            include_metadata: false,
+            response_format: api::DocumentResponseFormat::Typed.into(),
+        })
+        .await
+        .expect("typed response after restart")
+        .into_inner();
+    assert_eq!(
+        recovered
+            .typed_document
+            .expect("typed document")
+            .fields
+            .len(),
+        2
+    );
+    restarted.shutdown().await.expect("restart shutdown");
 }
 
 #[tokio::test]
@@ -256,6 +365,7 @@ async fn real_server_seals_reads_and_restarts_across_immutable_generations() {
                 key: string_key(&format!("sealed-{index:04}")),
                 fields: Vec::new(),
                 include_metadata: true,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect("read sealed")
@@ -322,6 +432,7 @@ async fn grpc_crud_round_trips_every_type_array_projection_and_restart() {
                 key: string_key("record-a"),
                 fields: vec!["title".to_owned()],
                 include_metadata: true,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect("projected get")
@@ -349,6 +460,7 @@ async fn grpc_crud_round_trips_every_type_array_projection_and_restart() {
             ],
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("batch")
@@ -368,6 +480,7 @@ async fn grpc_crud_round_trips_every_type_array_projection_and_restart() {
             key: string_key("record-a"),
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("recovered")
@@ -398,6 +511,7 @@ async fn grpc_crud_round_trips_every_type_array_projection_and_restart() {
                 key: string_key("record-a"),
                 fields: Vec::new(),
                 include_metadata: false,
+                response_format: api::DocumentResponseFormat::Json.into(),
             })
             .await
             .expect_err("deleted")
@@ -544,6 +658,7 @@ async fn crash_after_complete_frame_recovers_a_valid_cache_prefix() {
             key: string_key("crash-key"),
             fields: Vec::new(),
             include_metadata: true,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await;
     if recovered.is_ok() {

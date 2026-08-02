@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://srotara.example/schemas/scm-native-v1.json",
+  "title": "Srotara native SCM comparison result V1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "benchmark",
+    "run_id",
+    "timestamp_epoch_seconds",
+    "status",
+    "environment",
+    "dataset",
+    "method",
+    "endpoints",
+    "measurements",
+    "summaries"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "benchmark": { "const": "scm-native-postgresql-srotara-comparison" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "timestamp_epoch_seconds": { "type": "integer", "minimum": 0 },
+    "status": { "const": "complete" },
+    "environment": { "type": "object" },
+    "dataset": { "type": "object" },
+    "method": { "type": "object" },
+    "endpoints": { "type": "object" },
+    "measurements": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/measurement" }
+    },
+    "summaries": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/summary" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "latency": {
+      "type": "object",
+      "required": ["minimum", "p50", "p95", "p99", "p999", "maximum"],
+      "properties": {
+        "minimum": { "type": "integer", "minimum": 0 },
+        "p50": { "type": "integer", "minimum": 0 },
+        "p95": { "type": "integer", "minimum": 0 },
+        "p99": { "type": "integer", "minimum": 0 },
+        "p999": { "type": "integer", "minimum": 0 },
+        "maximum": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "measurement": {
+      "type": "object",
+      "required": [
+        "workload",
+        "path",
+        "repetition",
+        "operations",
+        "logical_lookups",
+        "operations_per_second",
+        "logical_lookups_per_second",
+        "errors",
+        "latency_microseconds"
+      ],
+      "properties": {
+        "workload": { "type": "string" },
+        "path": { "type": "string" },
+        "repetition": { "type": "integer", "minimum": 1 },
+        "operations": { "type": "integer", "minimum": 0 },
+        "logical_lookups": { "type": "integer", "minimum": 0 },
+        "operations_per_second": { "type": "number", "minimum": 0 },
+        "logical_lookups_per_second": { "type": "number", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 },
+        "latency_microseconds": { "$ref": "#/$defs/latency" }
+      },
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "workload",
+        "path",
+        "repetitions",
+        "median_operations_per_second",
+        "minimum_operations_per_second",
+        "maximum_operations_per_second",
+        "median_logical_lookups_per_second",
+        "median_latency_microseconds",
+        "total_errors"
+      ],
+      "properties": {
+        "workload": { "type": "string" },
+        "path": { "type": "string" },
+        "repetitions": { "type": "integer", "minimum": 1 },
+        "median_operations_per_second": { "type": "number", "minimum": 0 },
+        "minimum_operations_per_second": { "type": "number", "minimum": 0 },
+        "maximum_operations_per_second": { "type": "number", "minimum": 0 },
+        "median_logical_lookups_per_second": { "type": "number", "minimum": 0 },
+        "median_latency_microseconds": { "$ref": "#/$defs/latency" },
+        "total_errors": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

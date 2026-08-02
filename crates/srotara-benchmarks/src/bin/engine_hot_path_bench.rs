@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &PrimaryKey::String(format!("record-{:08}", arguments.records - 1)),
             &[],
         )?;
-        Ok(u64::try_from(document.json.len()).unwrap_or(u64::MAX))
+        Ok(u64::try_from(document.to_json()?.len()).unwrap_or(u64::MAX))
     })?);
     workloads.push(measure("sealed-primary-hit", arguments.iterations, |_| {
         let document = engine.get(
@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &PrimaryKey::String("record-00000000".to_owned()),
             &[],
         )?;
-        Ok(u64::try_from(document.json.len()).unwrap_or(u64::MAX))
+        Ok(u64::try_from(document.to_json()?.len()).unwrap_or(u64::MAX))
     })?);
     workloads.push(measure(
         "primary-key-miss",
@@ -185,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &PrimaryKey::String(format!("record-{:08}", index % arguments.records)),
                 &primary_projection,
             )?;
-            Ok(u64::try_from(document.json.len()).unwrap_or(u64::MAX))
+            Ok(u64::try_from(document.to_json()?.len()).unwrap_or(u64::MAX))
         },
     )?);
     workloads.push(measure(
@@ -197,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &PrimaryKey::String(format!("record-{:08}", index % arguments.records)),
                 &two_field_projection,
             )?;
-            Ok(u64::try_from(document.json.len()).unwrap_or(u64::MAX))
+            Ok(u64::try_from(document.to_json()?.len()).unwrap_or(u64::MAX))
         },
     )?);
     workloads.push(measure("full-projection", arguments.iterations, |index| {
@@ -206,7 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &PrimaryKey::String(format!("record-{:08}", index % arguments.records)),
             &[],
         )?;
-        Ok(u64::try_from(document.json.len()).unwrap_or(u64::MAX))
+        Ok(u64::try_from(document.to_json()?.len()).unwrap_or(u64::MAX))
     })?);
     workloads.push(measure(
         "string-equality-index",

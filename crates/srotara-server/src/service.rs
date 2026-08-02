@@ -4,13 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate};
 use futures_util::{Stream, StreamExt, stream};
 use prost::Message;
-use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use srotara_api::v1 as api;
 use srotara_api::v1::cluster_query_service_server::ClusterQueryService;
@@ -25,8 +22,8 @@ use srotara_catalog as catalog;
 use srotara_catalog::{Catalog, CatalogError, SchemaError};
 use srotara_cluster::{Key as ClusterKey, PartitionRow, Topology, decode_cursor, reduce_page};
 use srotara_engine::{
-    CompactionReport, Document, DocumentEngine, DocumentMetadata, EngineError, ExpirationInput,
-    PrimaryKey, QueryResult, RowPredicate,
+    CompactionReport, Document, DocumentEngine, DocumentField, DocumentMetadata, DocumentValue,
+    EngineError, ExpirationInput, PrimaryKey, QueryResult, RowPredicate,
 };
 use srotara_functions::{
     AbiCardinality, AbiEntry, AbiValueType, ExecutionLimits, FunctionDescriptor, FunctionError,
@@ -533,13 +530,29 @@ impl ServiceState {
                     }
                     let mut page = Vec::with_capacity(response.documents.len());
                     for document in response.documents {
-                        received_bytes = received_bytes.saturating_add(
-                            u64::try_from(document.document_json.len()).unwrap_or(u64::MAX),
-                        );
+                        let value =
+                            if prepared.response_format == api::DocumentResponseFormat::Typed {
+                                document
+                                    .typed_document
+                                    .ok_or_else(|| {
+                                        typed_status(
+                                            Code::DataLoss,
+                                            api::ErrorCode::StorageCorruption,
+                                            "partition omitted typed document",
+                                            request_id.to_owned(),
+                                            false,
+                                        )
+                                    })?
+                                    .encode_to_vec()
+                            } else {
+                                document.document_json
+                            };
+                        received_bytes = received_bytes
+                            .saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
                         page.push(PartitionRow {
                             partition_id: document.partition_id,
                             document_id: document.document_id,
-                            value: document.document_json,
+                            value,
                         });
                     }
                     pages.push(page);
@@ -588,8 +601,32 @@ impl ServiceState {
         aggregate.partitions_completed = u32::try_from(completed.len()).unwrap_or(u32::MAX);
         aggregate.coordinator_rows_buffered = rows_buffered;
         aggregate.coordinator_bytes_received = received_bytes;
+        let (documents, typed_documents) =
+            if prepared.response_format == api::DocumentResponseFormat::Typed {
+                let typed = reduced
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        api::TypedDocument::decode(row.value.as_slice()).map_err(|_| {
+                            typed_status(
+                                Code::DataLoss,
+                                api::ErrorCode::StorageCorruption,
+                                "partition typed document is malformed",
+                                request_id.to_owned(),
+                                false,
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (Vec::new(), typed)
+            } else {
+                (
+                    reduced.rows.into_iter().map(|row| row.value).collect(),
+                    Vec::new(),
+                )
+            };
         Ok(api::QueryResponse {
-            documents: reduced.rows.into_iter().map(|row| row.value).collect(),
+            documents,
             explain: prepared.include_explain.then_some(aggregate),
             request_id: request_id.to_owned(),
             next_cursor: reduced.next_cursor.unwrap_or_default(),
@@ -602,6 +639,7 @@ impl ServiceState {
                 partition_errors: errors,
                 retry_count: u32::try_from(cluster.query_retries).unwrap_or(u32::MAX),
             }),
+            typed_documents,
         })
     }
 
@@ -679,6 +717,7 @@ impl ServiceState {
             .query
             .ok_or_else(|| Status::invalid_argument("partition query missing"))?;
         let prepared = prepare_query(query).map_err(Status::invalid_argument)?;
+        let response_format = prepared.response_format;
         let cancellation = Arc::new(AtomicBool::new(false));
         let _guard = CancellationGuard(Arc::clone(&cancellation));
         let registry = Arc::clone(&self.function_registry);
@@ -696,18 +735,33 @@ impl ServiceState {
             })
             .await?;
         let has_more = result.next_cursor.is_some();
+        let documents = result
+            .documents
+            .into_iter()
+            .map(|document| {
+                let document_id = document.metadata.document_id;
+                if response_format == api::DocumentResponseFormat::Typed {
+                    Ok(api::PartitionDocument {
+                        partition_id,
+                        document_id,
+                        document_json: Vec::new(),
+                        typed_document: Some(api_typed_document(document.fields)),
+                    })
+                } else {
+                    Ok(api::PartitionDocument {
+                        partition_id,
+                        document_id,
+                        document_json: document.to_json()?,
+                        typed_document: None,
+                    })
+                }
+            })
+            .collect::<Result<Vec<_>, EngineError>>()
+            .map_err(|error| engine_status(error, request_id))?;
         Ok(api::PartitionQueryResponse {
             partition_id,
             topology_epoch: epoch,
-            documents: result
-                .documents
-                .into_iter()
-                .map(|document| api::PartitionDocument {
-                    partition_id,
-                    document_id: document.metadata.document_id,
-                    document_json: document.json,
-                })
-                .collect(),
+            documents,
             explain: Some(api_query_explain(result.explain)),
             has_more,
             request_id: request_id.to_owned(),
@@ -1527,7 +1581,7 @@ impl DocumentService for ServiceState {
         let request_id = self.request_id(&request);
         let input = request.into_inner();
         let collection = input.collection;
-        let document = document_input_json(input.document).map_err(|reason| {
+        let document = document_input(input.document).map_err(|reason| {
             typed_status(
                 Code::InvalidArgument,
                 api::ErrorCode::SchemaViolation,
@@ -1549,8 +1603,13 @@ impl DocumentService for ServiceState {
             let routing_collection = collection.clone();
             let routing_document = document.clone();
             Some(
-                self.engine_call(&request_id, move |engine| {
-                    engine.primary_key_from_json(&routing_collection, &routing_document)
+                self.engine_call(&request_id, move |engine| match &routing_document {
+                    EngineDocumentInput::Json(document) => {
+                        engine.primary_key_from_json(&routing_collection, document)
+                    }
+                    EngineDocumentInput::Typed(fields) => {
+                        engine.primary_key_from_typed(&routing_collection, fields)
+                    }
                 })
                 .await?,
             )
@@ -1558,13 +1617,23 @@ impl DocumentService for ServiceState {
             None
         };
         let stored = if let Some(routing_key) = routing_key {
-            self.keyed_engine_call(&routing_key, &request_id, move |engine| {
-                engine.put_json(&collection, &document, expiration)
+            self.keyed_engine_call(&routing_key, &request_id, move |engine| match document {
+                EngineDocumentInput::Json(document) => {
+                    engine.put_json(&collection, &document, expiration)
+                }
+                EngineDocumentInput::Typed(fields) => {
+                    engine.put_typed(&collection, &fields, expiration)
+                }
             })
             .await?
         } else {
-            self.engine_call(&request_id, move |engine| {
-                engine.put_json(&collection, &document, expiration)
+            self.engine_call(&request_id, move |engine| match document {
+                EngineDocumentInput::Json(document) => {
+                    engine.put_json(&collection, &document, expiration)
+                }
+                EngineDocumentInput::Typed(fields) => {
+                    engine.put_typed(&collection, &fields, expiration)
+                }
             })
             .await?
         };
@@ -1575,7 +1644,14 @@ impl DocumentService for ServiceState {
             commit_sequence = stored.metadata.commit_sequence,
             "request_completed"
         );
-        Ok(self.response(api_document(stored, request_id.clone()), &request_id))
+        let response = api_document(
+            stored,
+            request_id.clone(),
+            api::DocumentResponseFormat::Json,
+            true,
+        )
+        .map_err(|error| engine_status(error, &request_id))?;
+        Ok(self.response(response, &request_id))
     }
 
     async fn put_documents(
@@ -1633,7 +1709,7 @@ impl DocumentService for ServiceState {
                 {
                     item_ids.remove(&expired);
                 }
-                let document = match document_input_json(item.document) {
+                let document = match document_input(item.document) {
                     Ok(document) => document,
                     Err(reason) => {
                         yield Ok(api::PutDocumentResult {
@@ -1668,15 +1744,34 @@ impl DocumentService for ServiceState {
                 let collection = item.collection;
                 let engine = Arc::clone(&state.document_engine);
                 let result = tokio::task::spawn_blocking(move || {
-                    engine.put_json(&collection, &document, expiration)
+                    match document {
+                        EngineDocumentInput::Json(document) => {
+                            engine.put_json(&collection, &document, expiration)
+                        }
+                        EngineDocumentInput::Typed(fields) => {
+                            engine.put_typed(&collection, &fields, expiration)
+                        }
+                    }
                 })
                 .await;
                 match result {
-                    Ok(Ok(document)) => yield Ok(api::PutDocumentResult {
-                        item_id,
-                        document: Some(api_document(document, output_request_id.clone())),
-                        error: None,
-                    }),
+                    Ok(Ok(document)) => match api_document(
+                        document,
+                        output_request_id.clone(),
+                        api::DocumentResponseFormat::Json,
+                        true,
+                    ) {
+                        Ok(document) => yield Ok(api::PutDocumentResult {
+                            item_id,
+                            document: Some(document),
+                            error: None,
+                        }),
+                        Err(error) => yield Ok(api::PutDocumentResult {
+                            item_id,
+                            document: None,
+                            error: Some(engine_error_detail(error, &output_request_id)),
+                        }),
+                    },
                     Ok(Err(error)) => yield Ok(api::PutDocumentResult {
                         item_id,
                         document: None,
@@ -1709,6 +1804,16 @@ impl DocumentService for ServiceState {
         authorize(&request, Role::Reader, "document.get")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
+        let format = response_format(input.response_format).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let include_metadata = input.include_metadata;
         let collection = input.collection;
         let key = primary_key(input.key).map_err(|reason| {
             typed_status(
@@ -1726,7 +1831,9 @@ impl DocumentService for ServiceState {
                 engine.get(&collection, &key, &fields)
             })
             .await?;
-        Ok(self.response(api_document(document, request_id.clone()), &request_id))
+        let response = api_document(document, request_id.clone(), format, include_metadata)
+            .map_err(|error| engine_status(error, &request_id))?;
+        Ok(self.response(response, &request_id))
     }
 
     async fn batch_get_documents(
@@ -1736,6 +1843,16 @@ impl DocumentService for ServiceState {
         authorize(&request, Role::Reader, "document.batch_get")?;
         let request_id = self.request_id(&request);
         let input = request.into_inner();
+        let format = response_format(input.response_format).map_err(|reason| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                reason,
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let include_metadata = input.include_metadata;
         if input.items.is_empty() || input.items.len() > srotara_engine::MAX_BATCH_ITEMS {
             return Err(typed_status(
                 Code::InvalidArgument,
@@ -1780,11 +1897,20 @@ impl DocumentService for ServiceState {
             .into_iter()
             .zip(results)
             .map(|(item_id, result)| match result {
-                Ok(document) => api::BatchGetDocumentResult {
-                    item_id,
-                    document: Some(api_document(document, request_id.clone())),
-                    error: None,
-                },
+                Ok(document) => {
+                    match api_document(document, String::new(), format, include_metadata) {
+                        Ok(document) => api::BatchGetDocumentResult {
+                            item_id,
+                            document: Some(document),
+                            error: None,
+                        },
+                        Err(error) => api::BatchGetDocumentResult {
+                            item_id,
+                            document: None,
+                            error: Some(engine_error_detail(error, &request_id)),
+                        },
+                    }
+                }
                 Err(error) => api::BatchGetDocumentResult {
                     item_id,
                     document: None,
@@ -1865,6 +1991,7 @@ impl QueryService for ServiceState {
             )
         })?;
         let include_explain = prepared.include_explain;
+        let format = prepared.response_format;
         let cancellation = Arc::new(AtomicBool::new(false));
         let _cancellation_guard = CancellationGuard(Arc::clone(&cancellation));
         let registry = Arc::clone(&self.function_registry);
@@ -1874,10 +2001,9 @@ impl QueryService for ServiceState {
                 execute_prepared_query(engine, &registry, &catalog, prepared, cancellation)
             })
             .await?;
-        Ok(self.response(
-            query_response(result, include_explain, &request_id),
-            &request_id,
-        ))
+        let response = query_response_with_format(result, include_explain, &request_id, format)
+            .map_err(|error| engine_status(error, &request_id))?;
+        Ok(self.response(response, &request_id))
     }
 
     #[allow(deprecated)]
@@ -2042,6 +2168,7 @@ struct PreparedQuery {
     projection: Vec<String>,
     limit: usize,
     include_explain: bool,
+    response_format: api::DocumentResponseFormat,
     cursor: Option<String>,
     custom_predicate: Option<api::CustomPredicateInvocation>,
 }
@@ -2051,6 +2178,7 @@ fn prepare_query(request: api::ExecuteQueryRequest) -> Result<PreparedQuery, &'s
     if !request.query.is_empty() {
         return Err("legacy opaque query bytes are unsupported");
     }
+    let format = response_format(request.response_format)?;
     Ok(PreparedQuery {
         collection: request.collection,
         expression: query_expression(request.expression)?,
@@ -2061,6 +2189,7 @@ fn prepare_query(request: api::ExecuteQueryRequest) -> Result<PreparedQuery, &'s
             usize::try_from(request.limit).unwrap_or(usize::MAX)
         },
         include_explain: request.explain,
+        response_format: format,
         cursor: (!request.cursor.is_empty()).then_some(request.cursor),
         custom_predicate: request.custom_predicate,
     })
@@ -2591,21 +2720,42 @@ fn parse_abi_timestamp(value: &str) -> Result<i64, EngineError> {
         .map_err(|_| EngineError::Function(FunctionError::InvalidInput))
 }
 
-fn query_response(
+fn query_response_with_format(
     result: QueryResult,
     include_explain: bool,
     request_id: &str,
-) -> api::QueryResponse {
-    api::QueryResponse {
-        documents: result
-            .documents
-            .into_iter()
-            .map(|document| document.json)
-            .collect(),
+    format: api::DocumentResponseFormat,
+) -> Result<api::QueryResponse, EngineError> {
+    let (documents, typed_documents) = document_payloads(result.documents, format)?;
+    Ok(api::QueryResponse {
+        documents,
         explain: include_explain.then(|| api_query_explain(result.explain)),
         request_id: request_id.to_owned(),
         next_cursor: result.next_cursor.unwrap_or_default(),
         distributed: None,
+        typed_documents,
+    })
+}
+
+fn document_payloads(
+    documents: Vec<Document>,
+    format: api::DocumentResponseFormat,
+) -> Result<(Vec<Vec<u8>>, Vec<api::TypedDocument>), EngineError> {
+    match format {
+        api::DocumentResponseFormat::Typed => Ok((
+            Vec::new(),
+            documents
+                .into_iter()
+                .map(|document| api_typed_document(document.fields))
+                .collect(),
+        )),
+        api::DocumentResponseFormat::Unspecified | api::DocumentResponseFormat::Json => Ok((
+            documents
+                .iter()
+                .map(Document::to_json)
+                .collect::<Result<_, _>>()?,
+            Vec::new(),
+        )),
     }
 }
 
@@ -2938,6 +3088,7 @@ struct BatchItemResult {
     deduplication_key: String,
     fingerprint: Vec<u8>,
     include_explain: bool,
+    response_format: api::DocumentResponseFormat,
     result: Result<QueryResult, api::ErrorDetail>,
 }
 
@@ -2979,6 +3130,7 @@ async fn run_batch_item(
         }
     };
     let include_explain = prepared.include_explain;
+    let response_format = prepared.response_format;
     let permit = match timeout_at(deadline, permits.acquire_owned()).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
@@ -3020,6 +3172,7 @@ async fn run_batch_item(
         deduplication_key,
         fingerprint,
         include_explain,
+        response_format,
         result,
     }
 }
@@ -3050,6 +3203,7 @@ fn invalid_batch_item(
         deduplication_key,
         fingerprint,
         include_explain: false,
+        response_format: api::DocumentResponseFormat::Json,
     }
 }
 
@@ -3069,6 +3223,7 @@ fn timeout_batch_item(
         deduplication_key,
         fingerprint,
         include_explain: false,
+        response_format: api::DocumentResponseFormat::Json,
     }
 }
 
@@ -3088,6 +3243,7 @@ fn internal_batch_item(
         deduplication_key,
         fingerprint,
         include_explain: false,
+        response_format: api::DocumentResponseFormat::Json,
     }
 }
 
@@ -3103,6 +3259,7 @@ async fn send_batch_result(
         deduplication_key,
         fingerprint,
         include_explain,
+        response_format,
         result,
     } = item;
     match result {
@@ -3126,14 +3283,17 @@ async fn send_batch_result(
                 explain,
                 next_cursor,
             } = result;
-            let mut documents = documents
-                .into_iter()
-                .map(|document| document.json)
-                .collect::<VecDeque<_>>();
-            let total_chunks = documents.len().max(1).div_ceil(chunk_documents);
+            let (documents, typed_documents) =
+                document_payloads(documents, response_format).map_err(|_| ())?;
+            let mut documents = VecDeque::from(documents);
+            let mut typed_documents = VecDeque::from(typed_documents);
+            let document_count = documents.len().max(typed_documents.len());
+            let total_chunks = document_count.max(1).div_ceil(chunk_documents);
             for sequence in 0..total_chunks {
-                let take = chunk_documents.min(documents.len());
-                let chunk = documents.drain(..take).collect();
+                let json_take = chunk_documents.min(documents.len());
+                let typed_take = chunk_documents.min(typed_documents.len());
+                let chunk = documents.drain(..json_take).collect();
+                let typed_chunk = typed_documents.drain(..typed_take).collect();
                 let completed = sequence + 1 == total_chunks;
                 sender
                     .send(Ok(api::QueryBatchResponse {
@@ -3150,6 +3310,7 @@ async fn send_batch_result(
                                 .flatten()
                                 .unwrap_or_default(),
                             distributed: None,
+                            typed_documents: typed_chunk,
                         }),
                         error: None,
                         completed,
@@ -3206,17 +3367,22 @@ async fn send_distributed_batch_result(
     };
     let api::QueryResponse {
         documents,
+        typed_documents,
         explain,
         next_cursor,
         distributed,
         ..
     } = response;
     let mut documents: VecDeque<_> = documents.into();
-    let total_chunks = documents.len().max(1).div_ceil(chunk_documents);
+    let mut typed_documents: VecDeque<_> = typed_documents.into();
+    let document_count = documents.len().max(typed_documents.len());
+    let total_chunks = document_count.max(1).div_ceil(chunk_documents);
     for sequence in 0..total_chunks {
         let completed = sequence + 1 == total_chunks;
         let take = chunk_documents.min(documents.len());
+        let typed_take = chunk_documents.min(typed_documents.len());
         let chunk = documents.drain(..take).collect();
+        let typed_chunk = typed_documents.drain(..typed_take).collect();
         sender
             .send(Ok(api::QueryBatchResponse {
                 batch_id: batch_id.to_owned(),
@@ -3232,6 +3398,7 @@ async fn send_distributed_batch_result(
                         String::new()
                     },
                     distributed: completed.then(|| distributed.clone()).flatten(),
+                    typed_documents: typed_chunk,
                 }),
                 error: None,
                 completed,
@@ -3511,7 +3678,13 @@ fn collection_definition(
     })
 }
 
-fn document_input_json(input: Option<api::DocumentInput>) -> Result<Vec<u8>, &'static str> {
+#[derive(Clone, Debug)]
+enum EngineDocumentInput {
+    Json(Vec<u8>),
+    Typed(Vec<DocumentField>),
+}
+
+fn document_input(input: Option<api::DocumentInput>) -> Result<EngineDocumentInput, &'static str> {
     let representation = input
         .and_then(|input| input.representation)
         .ok_or("document representation is required")?;
@@ -3520,24 +3693,27 @@ fn document_input_json(input: Option<api::DocumentInput>) -> Result<Vec<u8>, &'s
             if bytes.is_empty() {
                 Err("JSON document is empty")
             } else {
-                Ok(bytes)
+                Ok(EngineDocumentInput::Json(bytes))
             }
         }
         api::document_input::Representation::Typed(document) => {
-            let mut object = Map::new();
+            let mut names = HashSet::with_capacity(document.fields.len());
+            let mut fields = Vec::with_capacity(document.fields.len());
             for field in document.fields {
-                if field.name.is_empty() || object.contains_key(&field.name) {
+                if field.name.is_empty() || !names.insert(field.name.clone()) {
                     return Err("typed field name is empty or duplicated");
                 }
-                object.insert(field.name, typed_value(field.value)?);
+                fields.push(DocumentField {
+                    name: field.name,
+                    value: typed_value(field.value)?,
+                });
             }
-            serde_json::to_vec(&Value::Object(object))
-                .map_err(|_| "typed document could not be serialized")
+            Ok(EngineDocumentInput::Typed(fields))
         }
     }
 }
 
-fn typed_value(input: Option<api::FieldValue>) -> Result<Value, &'static str> {
+fn typed_value(input: Option<api::FieldValue>) -> Result<DocumentValue, &'static str> {
     let kind = input
         .and_then(|input| input.kind)
         .ok_or("typed field value is required")?;
@@ -3546,64 +3722,27 @@ fn typed_value(input: Option<api::FieldValue>) -> Result<Value, &'static str> {
             if api::NullValue::try_from(value).ok() != Some(api::NullValue::Null) {
                 return Err("null field value is invalid");
             }
-            Value::Null
+            DocumentValue::Null
         }
-        api::field_value::Kind::StringValue(value)
-        | api::field_value::Kind::DecimalValue(value)
-        | api::field_value::Kind::DateValue(value)
-        | api::field_value::Kind::TimestampValue(value) => Value::String(value),
-        api::field_value::Kind::Int64Value(value) => Value::Number(Number::from(value)),
-        api::field_value::Kind::Float64Value(value) => float_value(value),
-        api::field_value::Kind::BooleanValue(value) => Value::Bool(value),
-        api::field_value::Kind::BytesValue(value) => Value::String(BASE64.encode(value)),
-        api::field_value::Kind::StringArray(values) => {
-            Value::Array(values.values.into_iter().map(Value::String).collect())
-        }
-        api::field_value::Kind::Int64Array(values) => Value::Array(
-            values
-                .values
-                .into_iter()
-                .map(|value| Value::Number(Number::from(value)))
-                .collect(),
-        ),
-        api::field_value::Kind::Float64Array(values) => {
-            Value::Array(values.values.into_iter().map(float_value).collect())
-        }
-        api::field_value::Kind::DecimalArray(values) => {
-            Value::Array(values.values.into_iter().map(Value::String).collect())
-        }
-        api::field_value::Kind::DateArray(values) => {
-            Value::Array(values.values.into_iter().map(Value::String).collect())
-        }
+        api::field_value::Kind::StringValue(value) => DocumentValue::String(value),
+        api::field_value::Kind::Int64Value(value) => DocumentValue::Int64(value),
+        api::field_value::Kind::Float64Value(value) => DocumentValue::Float64(value),
+        api::field_value::Kind::DecimalValue(value) => DocumentValue::Decimal(value),
+        api::field_value::Kind::DateValue(value) => DocumentValue::Date(value),
+        api::field_value::Kind::TimestampValue(value) => DocumentValue::Timestamp(value),
+        api::field_value::Kind::BooleanValue(value) => DocumentValue::Boolean(value),
+        api::field_value::Kind::BytesValue(value) => DocumentValue::Bytes(value),
+        api::field_value::Kind::StringArray(values) => DocumentValue::StringArray(values.values),
+        api::field_value::Kind::Int64Array(values) => DocumentValue::Int64Array(values.values),
+        api::field_value::Kind::Float64Array(values) => DocumentValue::Float64Array(values.values),
+        api::field_value::Kind::DecimalArray(values) => DocumentValue::DecimalArray(values.values),
+        api::field_value::Kind::DateArray(values) => DocumentValue::DateArray(values.values),
         api::field_value::Kind::TimestampArray(values) => {
-            Value::Array(values.values.into_iter().map(Value::String).collect())
+            DocumentValue::TimestampArray(values.values)
         }
-        api::field_value::Kind::BooleanArray(values) => {
-            Value::Array(values.values.into_iter().map(Value::Bool).collect())
-        }
-        api::field_value::Kind::BytesArray(values) => Value::Array(
-            values
-                .values
-                .into_iter()
-                .map(|value| Value::String(BASE64.encode(value)))
-                .collect(),
-        ),
+        api::field_value::Kind::BooleanArray(values) => DocumentValue::BooleanArray(values.values),
+        api::field_value::Kind::BytesArray(values) => DocumentValue::BytesArray(values.values),
     })
-}
-
-fn float_value(value: f64) -> Value {
-    Number::from_f64(value).map_or_else(
-        || {
-            Value::String(if value.is_nan() {
-                "NaN".to_owned()
-            } else if value.is_sign_positive() {
-                "Infinity".to_owned()
-            } else {
-                "-Infinity".to_owned()
-            })
-        },
-        Value::Number,
-    )
 }
 
 fn expiration_input(
@@ -3636,13 +3775,77 @@ fn primary_key(input: Option<api::PrimaryKey>) -> Result<PrimaryKey, &'static st
     }
 }
 
-fn api_document(document: Document, request_id: String) -> api::DocumentResponse {
-    api::DocumentResponse {
-        collection: document.collection,
-        document_json: document.json,
-        metadata: Some(api_document_metadata(document.metadata)),
-        request_id,
+fn response_format(value: i32) -> Result<api::DocumentResponseFormat, &'static str> {
+    match api::DocumentResponseFormat::try_from(value)
+        .map_err(|_| "document response format is invalid")?
+    {
+        api::DocumentResponseFormat::Unspecified | api::DocumentResponseFormat::Json => {
+            Ok(api::DocumentResponseFormat::Json)
+        }
+        api::DocumentResponseFormat::Typed => Ok(api::DocumentResponseFormat::Typed),
     }
+}
+
+fn api_document(
+    document: Document,
+    request_id: String,
+    format: api::DocumentResponseFormat,
+    include_metadata: bool,
+) -> Result<api::DocumentResponse, EngineError> {
+    let metadata = include_metadata.then(|| api_document_metadata(document.metadata));
+    let (document_json, typed_document) = match format {
+        api::DocumentResponseFormat::Typed => {
+            (Vec::new(), Some(api_typed_document(document.fields)))
+        }
+        api::DocumentResponseFormat::Unspecified | api::DocumentResponseFormat::Json => {
+            (document.to_json()?, None)
+        }
+    };
+    Ok(api::DocumentResponse {
+        collection: document.collection,
+        document_json,
+        metadata,
+        request_id,
+        typed_document,
+    })
+}
+
+fn api_typed_document(fields: Vec<DocumentField>) -> api::TypedDocument {
+    api::TypedDocument {
+        fields: fields
+            .into_iter()
+            .map(|field| api::TypedField {
+                name: field.name,
+                value: Some(api_field_value(field.value)),
+            })
+            .collect(),
+    }
+}
+
+fn api_field_value(value: DocumentValue) -> api::FieldValue {
+    use api::field_value::Kind;
+    let kind = match value {
+        DocumentValue::Null => Kind::NullValue(api::NullValue::Null as i32),
+        DocumentValue::String(value) => Kind::StringValue(value),
+        DocumentValue::Int64(value) => Kind::Int64Value(value),
+        DocumentValue::Float64(value) => Kind::Float64Value(value),
+        DocumentValue::Decimal(value) => Kind::DecimalValue(value),
+        DocumentValue::Date(value) => Kind::DateValue(value),
+        DocumentValue::Timestamp(value) => Kind::TimestampValue(value),
+        DocumentValue::Boolean(value) => Kind::BooleanValue(value),
+        DocumentValue::Bytes(value) => Kind::BytesValue(value),
+        DocumentValue::StringArray(values) => Kind::StringArray(api::StringArray { values }),
+        DocumentValue::Int64Array(values) => Kind::Int64Array(api::Int64Array { values }),
+        DocumentValue::Float64Array(values) => Kind::Float64Array(api::Float64Array { values }),
+        DocumentValue::DecimalArray(values) => Kind::DecimalArray(api::DecimalArray { values }),
+        DocumentValue::DateArray(values) => Kind::DateArray(api::DateArray { values }),
+        DocumentValue::TimestampArray(values) => {
+            Kind::TimestampArray(api::TimestampArray { values })
+        }
+        DocumentValue::BooleanArray(values) => Kind::BooleanArray(api::BooleanArray { values }),
+        DocumentValue::BytesArray(values) => Kind::BytesArray(api::BytesArray { values }),
+    };
+    api::FieldValue { kind: Some(kind) }
 }
 
 fn api_document_metadata(metadata: DocumentMetadata) -> api::DocumentMetadata {

@@ -1,0 +1,4 @@
+grpcio==1.74.0
+protobuf==6.33.5
+psutil==7.0.0
+psycopg[binary]==3.2.9

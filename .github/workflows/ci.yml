@@ -95,6 +95,7 @@ jobs:
           cmp artifacts/datasets/first.manifest.json artifacts/datasets/second.manifest.json
           python -m json.tool benchmark-results/schema.json > /dev/null
           python -m json.tool benchmark-results/schema-v2.json > /dev/null
+          python -m json.tool benchmark-results/schema-v3.json > /dev/null
           bash -n scripts/phase0/profile-linux.sh
           bash -n scripts/phase0/run-peer-container.sh
 

@@ -1,4 +1,5 @@
 /target/
+/tmp/
 /fuzz/target/
 /.idea/
 /.vscode/
@@ -16,4 +17,6 @@ __pycache__/
 /benchmark-results/*.json
 !/benchmark-results/schema.json
 !/benchmark-results/schema-v2.json
+!/benchmark-results/schema-v3.json
+!/benchmark-results/scm-native-schema-v1.json
 !/benchmark-results/phase-*.json

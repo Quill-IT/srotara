@@ -25,6 +25,7 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
 tonic.workspace = true
 uuid.workspace = true
 xxhash-rust.workspace = true
@@ -68,3 +69,7 @@ path = "src/bin/engine_hot_path_bench.rs"
 [[bin]]
 name = "open-loop-load"
 path = "src/bin/open_loop_load.rs"
+
+[[bin]]
+name = "scm-native-compare"
+path = "src/bin/scm_native_compare.rs"

@@ -101,6 +101,7 @@ fn item(
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         }),
         timeout_ms,
         deduplication_key: deduplication_key.to_owned(),
@@ -139,6 +140,53 @@ async fn populated_server(records: usize) -> TestServer {
             .expect("put");
     }
     server
+}
+
+#[tokio::test]
+async fn correlated_batch_query_returns_typed_documents_without_json() {
+    let server = populated_server(20).await;
+    let mut queries = QueryServiceClient::connect(server.endpoint())
+        .await
+        .expect("queries");
+    let mut query = item(
+        "typed",
+        "typed-retry",
+        Some(equality(
+            "group",
+            api::field_value::Kind::StringValue("group-01".to_owned()),
+        )),
+        20,
+        30_000,
+    );
+    query.query.as_mut().expect("query").response_format =
+        api::DocumentResponseFormat::Typed.into();
+    let mut stream = queries
+        .execute_query_batch(api::ExecuteQueryBatchRequest {
+            batch_id: "typed-batch".to_owned(),
+            queries: vec![query],
+            max_parallelism: 1,
+        })
+        .await
+        .expect("typed batch")
+        .into_inner();
+    let mut typed_documents = Vec::new();
+    while let Some(chunk) = stream.message().await.expect("chunk") {
+        assert!(chunk.error.is_none());
+        let response = chunk.response.expect("response");
+        assert!(response.documents.is_empty());
+        typed_documents.extend(response.typed_documents);
+        if chunk.completed {
+            break;
+        }
+    }
+    assert_eq!(typed_documents.len(), 2);
+    assert!(typed_documents.iter().all(|document| {
+        document
+            .fields
+            .iter()
+            .any(|field| field.name == "id" && field.value.is_some())
+    }));
+    server.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -282,6 +330,7 @@ async fn correlated_batch_streams_completion_order_chunks_errors_and_metrics() {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("unary")
@@ -475,6 +524,7 @@ async fn batch_admission_deadlines_disconnect_and_unary_fairness_are_bounded() {
             consistency: 0,
             partial_result_policy: 0,
             topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
         })
         .await
         .expect("unary remains fair")

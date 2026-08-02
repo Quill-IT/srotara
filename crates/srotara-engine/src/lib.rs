@@ -141,15 +141,75 @@ pub struct DocumentMetadata {
     pub replaced: bool,
 }
 
+/// One logical field value at the engine/transport boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentValue {
+    /// Whole scalar or array is null.
+    Null,
+    /// UTF-8 string.
+    String(String),
+    /// Signed integer.
+    Int64(i64),
+    /// IEEE-754 binary64.
+    Float64(f64),
+    /// Canonical fixed-scale decimal text.
+    Decimal(String),
+    /// Canonical ISO-8601 date text.
+    Date(String),
+    /// Canonical RFC-3339 UTC timestamp text.
+    Timestamp(String),
+    /// Boolean.
+    Boolean(bool),
+    /// Opaque bytes.
+    Bytes(Vec<u8>),
+    /// UTF-8 string array.
+    StringArray(Vec<String>),
+    /// Signed integer array.
+    Int64Array(Vec<i64>),
+    /// IEEE-754 binary64 array.
+    Float64Array(Vec<f64>),
+    /// Canonical fixed-scale decimal text array.
+    DecimalArray(Vec<String>),
+    /// Canonical ISO-8601 date text array.
+    DateArray(Vec<String>),
+    /// Canonical RFC-3339 UTC timestamp text array.
+    TimestampArray(Vec<String>),
+    /// Boolean array.
+    BooleanArray(Vec<bool>),
+    /// Opaque byte array.
+    BytesArray(Vec<Vec<u8>>),
+}
+
+/// One projected field in schema order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentField {
+    /// Declared schema name.
+    pub name: String,
+    /// Logical value preserving the declared type and cardinality.
+    pub value: DocumentValue,
+}
+
 /// Public document and metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     /// Collection name.
     pub collection: String,
-    /// Canonical JSON response.
-    pub json: Vec<u8>,
+    /// Projected logical values in schema order.
+    pub fields: Vec<DocumentField>,
     /// Metadata.
     pub metadata: DocumentMetadata,
+}
+
+impl Document {
+    /// Serializes the logical values for the backward-compatible JSON adapter.
+    pub fn to_json(&self) -> Result<Vec<u8>, EngineError> {
+        let object = self
+            .fields
+            .iter()
+            .map(|field| Ok((field.name.clone(), document_json_value(&field.value)?)))
+            .collect::<Result<Map<String, Value>, EngineError>>()?;
+        serde_json::to_vec(&Value::Object(object)).map_err(|_| EngineError::Schema("JSON response"))
+    }
 }
 
 /// Stable query execution counters.
@@ -244,7 +304,7 @@ pub struct EnginePerformanceSnapshot {
     pub document_resolution_ns: u64,
     /// Cumulative residual-predicate nanoseconds.
     pub predicate_ns: u64,
-    /// Cumulative projection and JSON serialization nanoseconds.
+    /// Cumulative projection decode and logical-value materialization nanoseconds.
     pub serialization_ns: u64,
     /// Cumulative collection-state read-lock acquisition wait nanoseconds.
     pub state_lock_wait_ns: u64,
@@ -261,7 +321,7 @@ pub struct EnginePerformanceSnapshot {
 }
 
 /// Query result ordered by stable collection-local document ID.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueryResult {
     /// Stored documents.
     pub documents: Vec<Document>,
@@ -599,6 +659,18 @@ impl DocumentEngine {
         store.put(prepared, expiration)
     }
 
+    /// Validates typed logical fields without a JSON round trip and commits the document.
+    pub fn put_typed(
+        &self,
+        collection: &str,
+        fields: &[DocumentField],
+        expiration: ExpirationInput,
+    ) -> Result<Document, EngineError> {
+        let store = self.collection(collection)?;
+        let prepared = prepare_typed(&store.descriptor, fields)?;
+        store.put(prepared, expiration)
+    }
+
     /// Validates a JSON document and returns its typed primary key for partition routing.
     pub fn primary_key_from_json(
         &self,
@@ -610,27 +682,18 @@ impl DocumentEngine {
         }
         let store = self.collection(collection)?;
         let prepared = prepare_json(&store.descriptor, json)?;
-        let key_field = store
-            .descriptor
-            .schema
-            .fields
-            .iter()
-            .find(|field| field.key)
-            .ok_or(EngineError::Schema("primary key missing"))?;
-        match key_field.value_type {
-            ValueType::String => String::from_utf8(prepared.key)
-                .map(PrimaryKey::String)
-                .map_err(|_| EngineError::Schema("primary key encoding")),
-            ValueType::Int64 => prepared
-                .key
-                .as_slice()
-                .try_into()
-                .map(i64::from_le_bytes)
-                .map(PrimaryKey::Int64)
-                .map_err(|_| EngineError::Schema("primary key encoding")),
-            ValueType::Bytes => Ok(PrimaryKey::Bytes(prepared.key)),
-            _ => Err(EngineError::Schema("invalid primary key type")),
-        }
+        Self::prepared_primary_key(&store.descriptor, prepared)
+    }
+
+    /// Validates typed logical fields and returns their key for partition routing.
+    pub fn primary_key_from_typed(
+        &self,
+        collection: &str,
+        fields: &[DocumentField],
+    ) -> Result<PrimaryKey, EngineError> {
+        let store = self.collection(collection)?;
+        let prepared = prepare_typed(&store.descriptor, fields)?;
+        Self::prepared_primary_key(&store.descriptor, prepared)
     }
 
     /// Primary-key lookup through the mapped primary delta.
@@ -662,6 +725,32 @@ impl DocumentEngine {
         result
     }
 
+    fn prepared_primary_key(
+        descriptor: &CollectionDescriptor,
+        prepared: PreparedDocument,
+    ) -> Result<PrimaryKey, EngineError> {
+        let key_field = descriptor
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.key)
+            .ok_or(EngineError::Schema("primary key missing"))?;
+        match key_field.value_type {
+            ValueType::String => String::from_utf8(prepared.key)
+                .map(PrimaryKey::String)
+                .map_err(|_| EngineError::Schema("primary key encoding")),
+            ValueType::Int64 => prepared
+                .key
+                .as_slice()
+                .try_into()
+                .map(i64::from_le_bytes)
+                .map(PrimaryKey::Int64)
+                .map_err(|_| EngineError::Schema("primary key encoding")),
+            ValueType::Bytes => Ok(PrimaryKey::Bytes(prepared.key)),
+            _ => Err(EngineError::Schema("invalid primary key type")),
+        }
+    }
+
     /// Publishes a tombstone. Returns false for an already missing key.
     pub fn delete(
         &self,
@@ -688,10 +777,7 @@ impl DocumentEngine {
             .iter()
             .map(|key| encode_primary_key(&store.descriptor, key))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(canonical
-            .iter()
-            .map(|key| store.get(key, projection))
-            .collect())
+        store.batch_get(&canonical, projection)
     }
 
     /// Flushes every opened collection and advances durable sequences.
@@ -1598,8 +1684,42 @@ impl CollectionStore {
         self.get_internal(&prepared.key, &[], replaced)
     }
 
-    fn get(&self, key: &[u8], projection: &[String]) -> Result<Document, EngineError> {
-        self.get_internal(key, projection, false)
+    fn batch_get(
+        &self,
+        keys: &[Vec<u8>],
+        projection: &[String],
+    ) -> Result<Vec<Result<Document, EngineError>>, EngineError> {
+        let projection_plan = compile_projection(&self.descriptor, projection)?;
+        let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let now = self.now_micros();
+        let visible = self.visible_sequence.load(Ordering::Acquire);
+        let durable = self.durable_sequence.load(Ordering::Acquire);
+        let collection = self.descriptor.name.clone();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                let entry = state.resolve(key)?.ok_or(EngineError::DocumentNotFound)?;
+                let view = state.record(entry)?;
+                let metadata = view.metadata();
+                if !record_visible(metadata, visible, now) {
+                    return Err(EngineError::DocumentNotFound);
+                }
+                let fields = record_fields_profiled(view, &projection_plan, None, false)?;
+                Ok(Document {
+                    collection: collection.clone(),
+                    fields,
+                    metadata: DocumentMetadata {
+                        document_id: metadata.document_id,
+                        document_version: metadata.document_version,
+                        commit_sequence: metadata.commit_sequence,
+                        effective_expiration_utc_micros: metadata.effective_expiration_utc_micros,
+                        visible_sequence: visible,
+                        durable_sequence: durable,
+                        replaced: false,
+                    },
+                })
+            })
+            .collect())
     }
 
     fn get_profiled(
@@ -1629,6 +1749,7 @@ impl CollectionStore {
         }
         let planning_started = timing_enabled.then(Instant::now);
         let compiled = compile_expression(&self.descriptor, expression)?;
+        let projection_plan = compile_projection(&self.descriptor, projection)?;
         if !expression_has_index_anchor(&compiled) || expression_has_negated_residual(&compiled) {
             return Err(EngineError::Schema(
                 "query requires a positive indexed equality or range anchor",
@@ -1800,10 +1921,9 @@ impl CollectionStore {
                 .predicate_ns
                 .saturating_add(elapsed_optional_ns(predicate_started));
             let serialization_started = timing_enabled.then(Instant::now);
-            let json = record_json_profiled(
-                &self.descriptor,
+            let fields = record_fields_profiled(
                 view,
-                projection,
+                &projection_plan,
                 Some(&mut read_trace),
                 timing_enabled,
             )?;
@@ -1812,7 +1932,7 @@ impl CollectionStore {
                 .saturating_add(elapsed_optional_ns(serialization_started));
             documents.push(Document {
                 collection: self.descriptor.name.clone(),
-                json,
+                fields,
                 metadata: DocumentMetadata {
                     document_id,
                     document_version: metadata.document_version,
@@ -1858,6 +1978,7 @@ impl CollectionStore {
         mut trace: Option<&mut ReadPerformanceTrace>,
     ) -> Result<Document, EngineError> {
         let timing_enabled = trace.is_some();
+        let projection_plan = compile_projection(&self.descriptor, projection)?;
         let lock_wait_started = timing_enabled.then(Instant::now);
         let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
         let lock_hold_started = timing_enabled.then(Instant::now);
@@ -1877,12 +1998,12 @@ impl CollectionStore {
             return Err(EngineError::DocumentNotFound);
         };
         let validation_started = timing_enabled.then(Instant::now);
-        let metadata_view = if let Some(trace) = trace.as_deref_mut() {
+        let view = if let Some(trace) = trace.as_deref_mut() {
             state.record_profiled(entry, trace)?
         } else {
             state.record(entry)?
         };
-        let metadata = metadata_view.metadata();
+        let metadata = view.metadata();
         if let Some(trace) = trace.as_deref_mut() {
             trace.record_validation_ns = elapsed_optional_ns(validation_started);
         }
@@ -1898,31 +2019,20 @@ impl CollectionStore {
             }
             return Err(EngineError::DocumentNotFound);
         }
-        let loading_started = timing_enabled.then(Instant::now);
-        let view = if let Some(trace) = trace.as_deref_mut() {
-            state.record_profiled(entry, trace)?
-        } else {
-            state.record(entry)?
-        };
         if let Some(trace) = trace.as_deref_mut() {
-            trace.record_loading_ns = elapsed_optional_ns(loading_started);
+            trace.record_loading_ns = trace.record_validation_ns;
         }
         let document_id = metadata.document_id;
         let serialization_started = timing_enabled.then(Instant::now);
-        let json = record_json_profiled(
-            &self.descriptor,
-            view,
-            projection,
-            trace.as_deref_mut(),
-            timing_enabled,
-        )?;
+        let fields =
+            record_fields_profiled(view, &projection_plan, trace.as_deref_mut(), timing_enabled)?;
         if let Some(trace) = trace {
             trace.serialization_ns = elapsed_optional_ns(serialization_started);
             trace.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
         }
         Ok(Document {
             collection: self.descriptor.name.clone(),
-            json,
+            fields,
             metadata: DocumentMetadata {
                 document_id,
                 document_version: metadata.document_version,
@@ -4251,6 +4361,167 @@ fn prepare_json(
     Ok(PreparedDocument { fields, key })
 }
 
+fn prepare_typed(
+    descriptor: &CollectionDescriptor,
+    input_fields: &[DocumentField],
+) -> Result<PreparedDocument, EngineError> {
+    if input_fields.len() > descriptor.schema.fields.len() {
+        return Err(EngineError::Schema("unknown document fields"));
+    }
+    let mut input = HashMap::with_capacity(input_fields.len());
+    for field in input_fields {
+        if field.name.is_empty() || input.insert(field.name.as_str(), &field.value).is_some() {
+            return Err(EngineError::Schema(
+                "typed field name is empty or duplicated",
+            ));
+        }
+    }
+    if input.keys().any(|name| {
+        !descriptor
+            .schema
+            .fields
+            .iter()
+            .any(|field| field.name == **name)
+    }) {
+        return Err(EngineError::Schema("unknown document field"));
+    }
+
+    let mut fields = Vec::with_capacity(descriptor.schema.fields.len());
+    let mut key = None;
+    for field in &descriptor.schema.fields {
+        let value = match input.get(field.name.as_str()) {
+            Some(value) => typed_field(field, value)?,
+            None if field.nullable => RecordValue::Null,
+            None => return Err(EngineError::Schema("missing non-nullable field")),
+        };
+        if value == RecordValue::Null && !field.nullable {
+            return Err(EngineError::Schema("null non-nullable field"));
+        }
+        if field.key {
+            key = Some(canonical_key_value(&value)?);
+        }
+        fields.push(RecordField {
+            field_id: field.field_id,
+            value_type: record_type(field.value_type),
+            cardinality: record_cardinality(field.cardinality),
+            value,
+        });
+    }
+    let key = key.ok_or(EngineError::Schema("primary key missing"))?;
+    if key.is_empty() || key.len() > MAX_PRIMARY_KEY_BYTES {
+        return Err(EngineError::Schema("primary key size"));
+    }
+    Ok(PreparedDocument { fields, key })
+}
+
+fn typed_field(field: &NormalizedField, value: &DocumentValue) -> Result<RecordValue, EngineError> {
+    if matches!(value, DocumentValue::Null) {
+        return Ok(RecordValue::Null);
+    }
+    let mismatch = || EngineError::TypeMismatch(field.name.clone());
+    let value = match (field.cardinality, field.value_type, value) {
+        (Cardinality::Scalar, ValueType::String, DocumentValue::String(value)) => {
+            ensure_scalar_length(value.len())?;
+            RecordValue::String(value.clone())
+        }
+        (Cardinality::Scalar, ValueType::Int64, DocumentValue::Int64(value)) => {
+            RecordValue::Int64(*value)
+        }
+        (Cardinality::Scalar, ValueType::Float64, DocumentValue::Float64(value)) => {
+            RecordValue::Float64(*value)
+        }
+        (Cardinality::Scalar, ValueType::Decimal, DocumentValue::Decimal(value)) => {
+            RecordValue::Decimal(parse_decimal(
+                value,
+                field.precision.ok_or_else(mismatch)?,
+                field.scale.ok_or_else(mismatch)?,
+            )?)
+        }
+        (Cardinality::Scalar, ValueType::Date, DocumentValue::Date(value)) => {
+            RecordValue::Date(parse_date(value)?)
+        }
+        (Cardinality::Scalar, ValueType::Timestamp, DocumentValue::Timestamp(value)) => {
+            RecordValue::Timestamp(parse_timestamp(value)?)
+        }
+        (Cardinality::Scalar, ValueType::Boolean, DocumentValue::Boolean(value)) => {
+            RecordValue::Boolean(*value)
+        }
+        (Cardinality::Scalar, ValueType::Bytes, DocumentValue::Bytes(value)) => {
+            ensure_scalar_length(value.len())?;
+            RecordValue::Bytes(value.clone())
+        }
+        (Cardinality::Array, ValueType::String, DocumentValue::StringArray(values)) => {
+            ensure_array_length(values.len())?;
+            for value in values {
+                ensure_scalar_length(value.len())?;
+            }
+            RecordValue::StringArray(values.clone())
+        }
+        (Cardinality::Array, ValueType::Int64, DocumentValue::Int64Array(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::Int64Array(values.clone())
+        }
+        (Cardinality::Array, ValueType::Float64, DocumentValue::Float64Array(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::Float64Array(values.clone())
+        }
+        (Cardinality::Array, ValueType::Decimal, DocumentValue::DecimalArray(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::DecimalArray(
+                values
+                    .iter()
+                    .map(|value| {
+                        parse_decimal(
+                            value,
+                            field.precision.ok_or_else(mismatch)?,
+                            field.scale.ok_or_else(mismatch)?,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        (Cardinality::Array, ValueType::Date, DocumentValue::DateArray(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::DateArray(
+                values
+                    .iter()
+                    .map(|value| parse_date(value))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        (Cardinality::Array, ValueType::Timestamp, DocumentValue::TimestampArray(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::TimestampArray(
+                values
+                    .iter()
+                    .map(|value| parse_timestamp(value))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        (Cardinality::Array, ValueType::Boolean, DocumentValue::BooleanArray(values)) => {
+            ensure_array_length(values.len())?;
+            RecordValue::BooleanArray(values.clone())
+        }
+        (Cardinality::Array, ValueType::Bytes, DocumentValue::BytesArray(values)) => {
+            ensure_array_length(values.len())?;
+            for value in values {
+                ensure_scalar_length(value.len())?;
+            }
+            RecordValue::BytesArray(values.clone())
+        }
+        _ => return Err(mismatch()),
+    };
+    Ok(value)
+}
+
+fn ensure_array_length(length: usize) -> Result<(), EngineError> {
+    if length > MAX_ARRAY_ELEMENTS {
+        Err(EngineError::Schema("array element count exceeds maximum"))
+    } else {
+        Ok(())
+    }
+}
+
 fn json_field(field: &NormalizedField, value: &Value) -> Result<RecordValue, EngineError> {
     if value.is_null() {
         return Ok(RecordValue::Null);
@@ -4447,33 +4718,28 @@ fn expiration_from_ttl(now: i64, seconds: u64) -> Result<i64, EngineError> {
         .ok_or(EngineError::InvalidExpiration)
 }
 
-fn record_json_profiled(
-    descriptor: &CollectionDescriptor,
-    record: srotara_storage::RecordView<'_>,
+fn compile_projection<'a>(
+    descriptor: &'a CollectionDescriptor,
     projection: &[String],
-    mut trace: Option<&mut ReadPerformanceTrace>,
-    timing_enabled: bool,
-) -> Result<Vec<u8>, EngineError> {
-    let selected = if projection.is_empty() {
-        None
-    } else {
-        let names = projection
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        if names.len() != projection.len()
-            || names.iter().any(|name| {
-                !descriptor
-                    .schema
-                    .fields
-                    .iter()
-                    .any(|field| field.name == **name)
-            })
-        {
-            return Err(EngineError::Schema("invalid projection"));
-        }
-        Some(names)
-    };
+) -> Result<Vec<&'a NormalizedField>, EngineError> {
+    if projection.is_empty() {
+        return Ok(descriptor.schema.fields.iter().collect());
+    }
+    let selected = projection
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    if selected.len() != projection.len()
+        || selected.iter().any(|name| {
+            !descriptor
+                .schema
+                .fields
+                .iter()
+                .any(|field| field.name == **name)
+        })
+    {
+        return Err(EngineError::Schema("invalid projection"));
+    }
     let key_name = descriptor
         .schema
         .fields
@@ -4481,14 +4747,22 @@ fn record_json_profiled(
         .find(|field| field.key)
         .map(|field| field.name.as_str())
         .ok_or(EngineError::Schema("schema primary key missing"))?;
-    let mut object = Map::new();
-    for field in &descriptor.schema.fields {
-        if selected
-            .as_ref()
-            .is_some_and(|names| !names.contains(field.name.as_str()) && field.name != key_name)
-        {
-            continue;
-        }
+    Ok(descriptor
+        .schema
+        .fields
+        .iter()
+        .filter(|field| selected.contains(field.name.as_str()) || field.name == key_name)
+        .collect())
+}
+
+fn record_fields_profiled(
+    record: srotara_storage::RecordView<'_>,
+    projection: &[&NormalizedField],
+    mut trace: Option<&mut ReadPerformanceTrace>,
+    timing_enabled: bool,
+) -> Result<Vec<DocumentField>, EngineError> {
+    let mut fields = Vec::with_capacity(projection.len());
+    for field in projection {
         let decode_started = timing_enabled.then(Instant::now);
         let value = record
             .field(field.field_id)?
@@ -4500,9 +4774,12 @@ fn record_json_profiled(
                 .saturating_add(elapsed_optional_ns(decode_started));
             trace.fields_decoded = trace.fields_decoded.saturating_add(1);
         }
-        object.insert(field.name.clone(), json_value(field, value)?);
+        fields.push(DocumentField {
+            name: field.name.clone(),
+            value: document_value(field, value)?,
+        });
     }
-    serde_json::to_vec(&Value::Object(object)).map_err(|_| EngineError::Schema("JSON response"))
+    Ok(fields)
 }
 
 fn elapsed_ns(started: Instant) -> u64 {
@@ -4513,51 +4790,91 @@ fn elapsed_optional_ns(started: Option<Instant>) -> u64 {
     started.map_or(0, elapsed_ns)
 }
 
-fn json_value(field: &NormalizedField, value: RecordValue) -> Result<Value, EngineError> {
+fn document_value(
+    field: &NormalizedField,
+    value: RecordValue,
+) -> Result<DocumentValue, EngineError> {
     if value == RecordValue::Null {
-        return Ok(Value::Null);
+        return Ok(DocumentValue::Null);
     }
     if field.cardinality == Cardinality::Array {
-        let values = match value {
-            RecordValue::StringArray(values) => values.into_iter().map(Value::String).collect(),
-            RecordValue::Int64Array(values) => values
-                .into_iter()
-                .map(|value| Value::Number(Number::from(value)))
-                .collect(),
-            RecordValue::Float64Array(values) => values.into_iter().map(float_json).collect(),
-            RecordValue::DecimalArray(values) => values
-                .into_iter()
-                .map(|value| Value::String(format_decimal(value, field.scale.unwrap_or(0))))
-                .collect(),
+        return Ok(match value {
+            RecordValue::StringArray(values) => DocumentValue::StringArray(values),
+            RecordValue::Int64Array(values) => DocumentValue::Int64Array(values),
+            RecordValue::Float64Array(values) => DocumentValue::Float64Array(values),
+            RecordValue::DecimalArray(values) => DocumentValue::DecimalArray(
+                values
+                    .into_iter()
+                    .map(|value| format_decimal(value, field.scale.unwrap_or(0)))
+                    .collect(),
+            ),
             RecordValue::DateArray(values) => values
                 .into_iter()
-                .map(|value| format_date(value).map(Value::String))
-                .collect::<Result<_, _>>()?,
+                .map(format_date)
+                .collect::<Result<Vec<_>, _>>()
+                .map(DocumentValue::DateArray)?,
             RecordValue::TimestampArray(values) => values
                 .into_iter()
-                .map(|value| format_timestamp(value).map(Value::String))
-                .collect::<Result<_, _>>()?,
-            RecordValue::BooleanArray(values) => values.into_iter().map(Value::Bool).collect(),
-            RecordValue::BytesArray(values) => values
-                .into_iter()
-                .map(|value| Value::String(BASE64.encode(value)))
-                .collect(),
+                .map(format_timestamp)
+                .collect::<Result<Vec<_>, _>>()
+                .map(DocumentValue::TimestampArray)?,
+            RecordValue::BooleanArray(values) => DocumentValue::BooleanArray(values),
+            RecordValue::BytesArray(values) => DocumentValue::BytesArray(values),
             _ => return Err(EngineError::Schema("stored array type mismatch")),
-        };
-        return Ok(Value::Array(values));
+        });
     }
     Ok(match value {
-        RecordValue::String(value) => Value::String(value),
-        RecordValue::Int64(value) => Value::Number(Number::from(value)),
-        RecordValue::Float64(value) => float_json(value),
+        RecordValue::String(value) => DocumentValue::String(value),
+        RecordValue::Int64(value) => DocumentValue::Int64(value),
+        RecordValue::Float64(value) => DocumentValue::Float64(value),
         RecordValue::Decimal(value) => {
-            Value::String(format_decimal(value, field.scale.unwrap_or(0)))
+            DocumentValue::Decimal(format_decimal(value, field.scale.unwrap_or(0)))
         }
-        RecordValue::Date(value) => Value::String(format_date(value)?),
-        RecordValue::Timestamp(value) => Value::String(format_timestamp(value)?),
-        RecordValue::Boolean(value) => Value::Bool(value),
-        RecordValue::Bytes(value) => Value::String(BASE64.encode(value)),
+        RecordValue::Date(value) => DocumentValue::Date(format_date(value)?),
+        RecordValue::Timestamp(value) => DocumentValue::Timestamp(format_timestamp(value)?),
+        RecordValue::Boolean(value) => DocumentValue::Boolean(value),
+        RecordValue::Bytes(value) => DocumentValue::Bytes(value),
         _ => return Err(EngineError::Schema("stored scalar type mismatch")),
+    })
+}
+
+fn document_json_value(value: &DocumentValue) -> Result<Value, EngineError> {
+    Ok(match value {
+        DocumentValue::Null => Value::Null,
+        DocumentValue::String(value)
+        | DocumentValue::Decimal(value)
+        | DocumentValue::Date(value)
+        | DocumentValue::Timestamp(value) => Value::String(value.clone()),
+        DocumentValue::Int64(value) => Value::Number(Number::from(*value)),
+        DocumentValue::Float64(value) => float_json(*value),
+        DocumentValue::Boolean(value) => Value::Bool(*value),
+        DocumentValue::Bytes(value) => Value::String(BASE64.encode(value)),
+        DocumentValue::StringArray(values)
+        | DocumentValue::DecimalArray(values)
+        | DocumentValue::DateArray(values)
+        | DocumentValue::TimestampArray(values) => {
+            Value::Array(values.iter().cloned().map(Value::String).collect())
+        }
+        DocumentValue::Int64Array(values) => Value::Array(
+            values
+                .iter()
+                .copied()
+                .map(Number::from)
+                .map(Value::Number)
+                .collect(),
+        ),
+        DocumentValue::Float64Array(values) => {
+            Value::Array(values.iter().copied().map(float_json).collect())
+        }
+        DocumentValue::BooleanArray(values) => {
+            Value::Array(values.iter().copied().map(Value::Bool).collect())
+        }
+        DocumentValue::BytesArray(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| Value::String(BASE64.encode(value)))
+                .collect(),
+        ),
     })
 }
 
@@ -4928,9 +5245,13 @@ mod tests {
             .expect("query mutable delta and boolean");
         assert_eq!(updated.documents.len(), 1);
         assert_eq!(
-            serde_json::from_slice::<Value>(&updated.documents[0].json)
-                .expect("json")
-                .get("id"),
+            serde_json::from_slice::<Value>(
+                &updated.documents[0]
+                    .to_json()
+                    .expect("updated document JSON"),
+            )
+            .expect("json")
+            .get("id"),
             Some(&Value::String("record-0000".to_owned()))
         );
         let inserted = engine
