@@ -4,6 +4,7 @@ mod manifest;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,6 +14,7 @@ use std::time::{Duration as StdDuration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
+use roaring::RoaringTreemap;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use srotara_catalog::{
@@ -711,13 +713,50 @@ impl DocumentEngine {
         }
         let result = store.and_then(|store| {
             let started = trace.is_some().then(Instant::now);
-            let canonical_key = encode_primary_key(&store.descriptor, key);
+            let canonical_key = canonical_primary_key(&store.descriptor, key);
             if let Some(trace) = trace.as_mut() {
                 trace.key_encoding_ns = elapsed_optional_ns(started);
             }
             canonical_key.and_then(|canonical_key| {
-                store.get_profiled(&canonical_key, projection, trace.as_mut())
+                store.get_profiled(canonical_key.as_bytes(), projection, trace.as_mut())
             })
+        });
+        if let Some(trace) = trace {
+            self.performance.record_key_read(trace);
+        }
+        result
+    }
+
+    /// Allocation-minimized lookup for one field addressed by an integer primary key.
+    pub fn get_int64_field(
+        &self,
+        collection: &str,
+        key: i64,
+        field_id: u16,
+    ) -> Result<DocumentValue, EngineError> {
+        let mut trace = self.sample_read();
+        let started = trace.is_some().then(Instant::now);
+        let store = self.collection(collection);
+        if let Some(trace) = trace.as_mut() {
+            trace.collection_lookup_ns = elapsed_optional_ns(started);
+        }
+        let result = store.and_then(|store| {
+            let started = trace.is_some().then(Instant::now);
+            let key = key.to_le_bytes();
+            let key_field = store
+                .descriptor
+                .schema
+                .fields
+                .iter()
+                .find(|field| field.key)
+                .ok_or(EngineError::Schema("schema primary key missing"))?;
+            if key_field.value_type != ValueType::Int64 {
+                return Err(EngineError::TypeMismatch("primary key".to_owned()));
+            }
+            if let Some(trace) = trace.as_mut() {
+                trace.key_encoding_ns = elapsed_optional_ns(started);
+            }
+            store.get_field_profiled(&key, field_id, trace.as_mut())
         });
         if let Some(trace) = trace {
             self.performance.record_key_read(trace);
@@ -1808,7 +1847,7 @@ impl CollectionStore {
         };
         let mut read_trace = ReadPerformanceTrace::default();
         let candidate_started = timing_enabled.then(Instant::now);
-        let mut candidates = BTreeSet::new();
+        let mut candidates = CandidateSet::new();
         for sealed in &state.sealed {
             let Some(index) = sealed.equality.as_ref() else {
                 continue;
@@ -1816,9 +1855,9 @@ impl CollectionStore {
             let universe = if expression_contains_not(&compiled) {
                 sealed_universe(sealed)?
             } else {
-                BTreeSet::new()
+                CandidateSet::new()
             };
-            candidates.extend(evaluate_immutable_expression(
+            candidates.union_assign(evaluate_immutable_expression(
                 &compiled,
                 index,
                 sealed.range.as_ref(),
@@ -1831,7 +1870,7 @@ impl CollectionStore {
         }
 
         if let Some(delta) = state.equality.as_ref() {
-            let mut mutable_universe = BTreeSet::new();
+            let mut mutable_universe = CandidateSet::new();
             if expression_contains_not(&compiled) {
                 state.current_documents.for_each(|entry| {
                     if primary_record_visible(entry.record, visible, now) {
@@ -1842,7 +1881,7 @@ impl CollectionStore {
                 explain.mutable_records_scanned =
                     u64::try_from(mutable_universe.len()).unwrap_or(u64::MAX);
             }
-            candidates.extend(evaluate_mutable_expression(
+            candidates.union_assign(evaluate_mutable_expression(
                 &compiled,
                 delta,
                 state.range.as_ref(),
@@ -2043,6 +2082,69 @@ impl CollectionStore {
                 replaced,
             },
         })
+    }
+
+    fn get_field_profiled(
+        &self,
+        key: &[u8],
+        field_id: u16,
+        mut trace: Option<&mut ReadPerformanceTrace>,
+    ) -> Result<DocumentValue, EngineError> {
+        let timing_enabled = trace.is_some();
+        let field = self
+            .descriptor
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.field_id == field_id)
+            .ok_or(EngineError::Schema("invalid projection"))?;
+        let lock_wait_started = timing_enabled.then(Instant::now);
+        let state = self.state.read().map_err(|_| EngineError::Poisoned)?;
+        let lock_hold_started = timing_enabled.then(Instant::now);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.state_lock_wait_ns = elapsed_optional_ns(lock_wait_started);
+        }
+        let lookup_started = timing_enabled.then(Instant::now);
+        let (entry, probes) = state.resolve_counted(key)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.primary_lookup_ns = elapsed_optional_ns(lookup_started);
+            trace.primary_generation_probes = probes;
+        }
+        let entry = entry.ok_or(EngineError::DocumentNotFound)?;
+        let validation_started = timing_enabled.then(Instant::now);
+        let view = if let Some(trace) = trace.as_deref_mut() {
+            state.record_profiled(entry, trace)?
+        } else {
+            state.record(entry)?
+        };
+        let metadata = view.metadata();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.record_validation_ns = elapsed_optional_ns(validation_started);
+            trace.record_loading_ns = trace.record_validation_ns;
+        }
+        let visible = self.visible_sequence.load(Ordering::Acquire);
+        if metadata.tombstone
+            || metadata.commit_sequence > visible
+            || metadata
+                .effective_expiration_utc_micros
+                .is_some_and(|expiration| self.now_micros() >= expiration)
+        {
+            return Err(EngineError::DocumentNotFound);
+        }
+        let decode_started = timing_enabled.then(Instant::now);
+        let value = view
+            .field(field.field_id)?
+            .ok_or(EngineError::Schema("stored field missing"))?
+            .decode()?;
+        let value = document_value(field, value)?;
+        if let Some(trace) = trace {
+            let decode_ns = elapsed_optional_ns(decode_started);
+            trace.field_decode_ns = trace.field_decode_ns.saturating_add(decode_ns);
+            trace.fields_decoded = trace.fields_decoded.saturating_add(1);
+            trace.serialization_ns = decode_ns;
+            trace.state_lock_hold_ns = elapsed_optional_ns(lock_hold_started);
+        }
+        Ok(value)
     }
 
     fn delete(&self, key: &[u8]) -> Result<Option<DocumentMetadata>, EngineError> {
@@ -4008,8 +4110,179 @@ fn expression_has_negated_residual(expression: &CompiledExpression) -> bool {
     }
 }
 
-fn sealed_universe(sealed: &SealedGeneration) -> Result<BTreeSet<u64>, EngineError> {
-    let mut universe = BTreeSet::new();
+const ROARING_CANDIDATE_THRESHOLD: usize = 4_096;
+
+#[derive(Clone, Debug)]
+enum CandidateSet {
+    Tree(BTreeSet<u64>),
+    Roaring(RoaringTreemap),
+}
+
+impl CandidateSet {
+    fn new() -> Self {
+        Self::Tree(BTreeSet::new())
+    }
+
+    fn from_ids(ids: Vec<u64>) -> Self {
+        if ids.len() >= ROARING_CANDIDATE_THRESHOLD {
+            Self::Roaring(ids.into_iter().collect())
+        } else {
+            Self::Tree(ids.into_iter().collect())
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Tree(values) => values.len(),
+            Self::Roaring(values) => usize::try_from(values.len()).unwrap_or(usize::MAX),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Tree(values) => values.is_empty(),
+            Self::Roaring(values) => values.is_empty(),
+        }
+    }
+
+    fn insert(&mut self, value: u64) {
+        match self {
+            Self::Tree(values) => {
+                values.insert(value);
+                self.promote_if_needed();
+            }
+            Self::Roaring(values) => {
+                values.insert(value);
+            }
+        }
+    }
+
+    fn union_assign(&mut self, other: Self) {
+        match other {
+            Self::Tree(right) => match self {
+                Self::Tree(left) => {
+                    left.extend(right);
+                    self.promote_if_needed();
+                }
+                Self::Roaring(left) => {
+                    left.extend(right);
+                }
+            },
+            Self::Roaring(right) => match self {
+                Self::Tree(left) => {
+                    let mut combined: RoaringTreemap = std::mem::take(left).into_iter().collect();
+                    combined |= right;
+                    *self = Self::Roaring(combined);
+                }
+                Self::Roaring(left) => {
+                    *left |= right;
+                }
+            },
+        }
+    }
+
+    fn intersect_assign(&mut self, other: &Self) {
+        let replacement = match (&mut *self, other) {
+            (Self::Tree(left), Self::Tree(right)) => {
+                left.retain(|value| right.contains(value));
+                None
+            }
+            (Self::Tree(left), Self::Roaring(right)) => {
+                left.retain(|value| right.contains(*value));
+                None
+            }
+            (Self::Roaring(left), Self::Tree(right)) => Some(Self::Tree(
+                right
+                    .iter()
+                    .filter(|value| left.contains(**value))
+                    .copied()
+                    .collect(),
+            )),
+            (Self::Roaring(left), Self::Roaring(right)) => {
+                *left &= right;
+                None
+            }
+        };
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        } else {
+            self.demote_if_needed();
+        }
+    }
+
+    fn difference(&self, excluded: &Self) -> Self {
+        let mut result = self.clone();
+        match (&mut result, excluded) {
+            (Self::Tree(left), Self::Tree(right)) => left.retain(|value| !right.contains(value)),
+            (Self::Tree(left), Self::Roaring(right)) => {
+                left.retain(|value| !right.contains(*value));
+            }
+            (Self::Roaring(left), Self::Tree(right)) => {
+                for value in right {
+                    left.remove(*value);
+                }
+            }
+            (Self::Roaring(left), Self::Roaring(right)) => {
+                *left -= right;
+            }
+        }
+        result.demote_if_needed();
+        result
+    }
+
+    fn promote_if_needed(&mut self) {
+        if matches!(self, Self::Tree(values) if values.len() >= ROARING_CANDIDATE_THRESHOLD)
+            && let Self::Tree(values) = std::mem::take(self)
+        {
+            *self = Self::Roaring(values.into_iter().collect());
+        }
+    }
+
+    fn demote_if_needed(&mut self) {
+        if matches!(self, Self::Roaring(values) if values.len() < ROARING_CANDIDATE_THRESHOLD as u64)
+            && let Self::Roaring(values) = std::mem::take(self)
+        {
+            *self = Self::Tree(values.into_iter().collect());
+        }
+    }
+}
+
+impl Default for CandidateSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum CandidateIntoIter {
+    Tree(std::collections::btree_set::IntoIter<u64>),
+    Roaring(Box<roaring::treemap::IntoIter>),
+}
+
+impl Iterator for CandidateIntoIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Tree(values) => values.next(),
+            Self::Roaring(values) => values.next(),
+        }
+    }
+}
+
+impl IntoIterator for CandidateSet {
+    type Item = u64;
+    type IntoIter = CandidateIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Tree(values) => CandidateIntoIter::Tree(values.into_iter()),
+            Self::Roaring(values) => CandidateIntoIter::Roaring(Box::new(values.into_iter())),
+        }
+    }
+}
+
+fn sealed_universe(sealed: &SealedGeneration) -> Result<CandidateSet, EngineError> {
+    let mut universe = CandidateSet::new();
     for document_id in
         sealed.documents.minimum_document_id()..=sealed.documents.maximum_document_id()
     {
@@ -4028,21 +4301,21 @@ fn evaluate_immutable_expression(
     expression: &CompiledExpression,
     index: &EqualityIndex,
     range: Option<&RangeIndex>,
-    universe: &BTreeSet<u64>,
+    universe: &CandidateSet,
     explain: &mut QueryExplain,
-) -> Result<BTreeSet<u64>, EngineError> {
+) -> Result<CandidateSet, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => {
             explain.immutable_posting_lookups = explain.immutable_posting_lookups.saturating_add(1);
             index
                 .lookup(term)?
-                .map_or_else(BTreeSet::new, |(_, ids)| ids.into_iter().collect())
+                .map_or_else(CandidateSet::new, |(_, ids)| CandidateSet::from_ids(ids))
         }
-        CompiledExpression::Range(term) => range
-            .ok_or(EngineError::Schema("range index is unavailable"))?
-            .lookup(term)?
-            .into_iter()
-            .collect(),
+        CompiledExpression::Range(term) => CandidateSet::from_ids(
+            range
+                .ok_or(EngineError::Schema("range index is unavailable"))?
+                .lookup(term)?,
+        ),
         CompiledExpression::Residual { .. } => universe.clone(),
         CompiledExpression::And(children) => {
             let mut ordered = children
@@ -4066,14 +4339,14 @@ fn evaluate_immutable_expression(
                     break;
                 }
                 let set = evaluate_immutable_expression(child, index, range, universe, explain)?;
-                result.retain(|document_id| set.contains(document_id));
+                result.intersect_assign(&set);
             }
             result
         }
         CompiledExpression::Or(children) => {
-            let mut result = BTreeSet::new();
+            let mut result = CandidateSet::new();
             for child in children {
-                result.extend(evaluate_immutable_expression(
+                result.union_assign(evaluate_immutable_expression(
                     child, index, range, universe, explain,
                 )?);
             }
@@ -4081,7 +4354,7 @@ fn evaluate_immutable_expression(
         }
         CompiledExpression::Not(child) => {
             let excluded = evaluate_immutable_expression(child, index, range, universe, explain)?;
-            universe.difference(&excluded).copied().collect()
+            universe.difference(&excluded)
         }
     })
 }
@@ -4133,39 +4406,39 @@ fn evaluate_mutable_expression(
     expression: &CompiledExpression,
     index: &MutableEqualityDelta,
     range: Option<&MutableRangeDelta>,
-    universe: &BTreeSet<u64>,
-) -> Result<BTreeSet<u64>, EngineError> {
+    universe: &CandidateSet,
+) -> Result<CandidateSet, EngineError> {
     Ok(match expression {
-        CompiledExpression::Equals(term) => index.lookup(term)?.into_iter().collect(),
-        CompiledExpression::Range(term) => range
-            .ok_or(EngineError::Schema("range index is unavailable"))?
-            .lookup(term)?
-            .into_iter()
-            .collect(),
+        CompiledExpression::Equals(term) => CandidateSet::from_ids(index.lookup(term)?),
+        CompiledExpression::Range(term) => CandidateSet::from_ids(
+            range
+                .ok_or(EngineError::Schema("range index is unavailable"))?
+                .lookup(term)?,
+        ),
         CompiledExpression::Residual { .. } => universe.clone(),
         CompiledExpression::And(children) => {
             let mut sets = children
                 .iter()
                 .map(|child| evaluate_mutable_expression(child, index, range, universe))
                 .collect::<Result<Vec<_>, _>>()?;
-            sets.sort_unstable_by_key(BTreeSet::len);
+            sets.sort_unstable_by_key(CandidateSet::len);
             let mut sets = sets.into_iter();
             let mut result = sets.next().unwrap_or_default();
             for set in sets {
-                result.retain(|document_id| set.contains(document_id));
+                result.intersect_assign(&set);
             }
             result
         }
         CompiledExpression::Or(children) => {
-            let mut result = BTreeSet::new();
+            let mut result = CandidateSet::new();
             for child in children {
-                result.extend(evaluate_mutable_expression(child, index, range, universe)?);
+                result.union_assign(evaluate_mutable_expression(child, index, range, universe)?);
             }
             result
         }
         CompiledExpression::Not(child) => {
             let excluded = evaluate_mutable_expression(child, index, range, universe)?;
-            universe.difference(&excluded).copied().collect()
+            universe.difference(&excluded)
         }
     })
 }
@@ -4643,22 +4916,48 @@ pub fn encode_primary_key(
     descriptor: &CollectionDescriptor,
     key: &PrimaryKey,
 ) -> Result<Vec<u8>, EngineError> {
+    Ok(canonical_primary_key(descriptor, key)?.as_bytes().to_vec())
+}
+
+enum CanonicalPrimaryKey<'a> {
+    Borrowed(&'a [u8]),
+    Int64([u8; size_of::<i64>()]),
+}
+
+impl CanonicalPrimaryKey<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Int64(bytes) => bytes,
+        }
+    }
+}
+
+fn canonical_primary_key<'a>(
+    descriptor: &CollectionDescriptor,
+    key: &'a PrimaryKey,
+) -> Result<CanonicalPrimaryKey<'a>, EngineError> {
     let field = descriptor
         .schema
         .fields
         .iter()
         .find(|field| field.key)
         .ok_or(EngineError::Schema("schema primary key missing"))?;
-    let bytes = match (field.value_type, key) {
-        (ValueType::String, PrimaryKey::String(value)) => value.as_bytes().to_vec(),
-        (ValueType::Int64, PrimaryKey::Int64(value)) => value.to_le_bytes().to_vec(),
-        (ValueType::Bytes, PrimaryKey::Bytes(value)) => value.clone(),
+    let canonical = match (field.value_type, key) {
+        (ValueType::String, PrimaryKey::String(value)) => {
+            CanonicalPrimaryKey::Borrowed(value.as_bytes())
+        }
+        (ValueType::Int64, PrimaryKey::Int64(value)) => {
+            CanonicalPrimaryKey::Int64(value.to_le_bytes())
+        }
+        (ValueType::Bytes, PrimaryKey::Bytes(value)) => CanonicalPrimaryKey::Borrowed(value),
         _ => return Err(EngineError::TypeMismatch(field.name.clone())),
     };
+    let bytes = canonical.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_PRIMARY_KEY_BYTES {
         return Err(EngineError::Schema("primary key size"));
     }
-    Ok(bytes)
+    Ok(canonical)
 }
 
 fn canonical_key_value(value: &RecordValue) -> Result<Vec<u8>, EngineError> {
@@ -5011,6 +5310,79 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn adaptive_candidate_sets_promote_and_preserve_boolean_results() {
+        let mut candidates = CandidateSet::from_ids(
+            (0..u64::try_from(ROARING_CANDIDATE_THRESHOLD - 1).unwrap_or(u64::MAX)).collect(),
+        );
+        assert!(matches!(candidates, CandidateSet::Tree(_)));
+        candidates.union_assign(CandidateSet::from_ids(vec![
+            u64::try_from(ROARING_CANDIDATE_THRESHOLD - 1).unwrap_or(u64::MAX),
+        ]));
+        assert!(matches!(candidates, CandidateSet::Roaring(_)));
+
+        let retained = CandidateSet::from_ids(vec![2, 4, 8]);
+        candidates.intersect_assign(&retained);
+        assert!(matches!(candidates, CandidateSet::Tree(_)));
+        assert_eq!(
+            candidates.clone().into_iter().collect::<Vec<_>>(),
+            vec![2, 4, 8]
+        );
+
+        let remaining = candidates.difference(&CandidateSet::from_ids(vec![4]));
+        assert_eq!(remaining.into_iter().collect::<Vec<_>>(), vec![2, 8]);
+    }
+
+    #[test]
+    fn point_read_canonical_keys_borrow_variable_bytes_and_stack_int64() {
+        let root = tempdir().expect("root");
+        let catalog = Catalog::open(root.path()).expect("catalog");
+        catalog
+            .create(&definition(), "create-string-keys")
+            .expect("create string collection");
+        let string_descriptor = catalog.get("Documents").expect("string descriptor");
+        let string_key = PrimaryKey::String("borrowed-key".to_owned());
+        let canonical = canonical_primary_key(&string_descriptor, &string_key).expect("string key");
+        assert!(matches!(canonical, CanonicalPrimaryKey::Borrowed(_)));
+        assert_eq!(canonical.as_bytes(), b"borrowed-key");
+        let PrimaryKey::String(string_value) = &string_key else {
+            unreachable!();
+        };
+        assert_eq!(
+            canonical.as_bytes().as_ptr(),
+            string_value.as_bytes().as_ptr()
+        );
+
+        let mut bytes_definition = definition();
+        bytes_definition.name = "ByteDocuments".to_owned();
+        bytes_definition.fields[0].value_type = ValueType::Bytes;
+        catalog
+            .create(&bytes_definition, "create-byte-keys")
+            .expect("create byte collection");
+        let bytes_descriptor = catalog.get("ByteDocuments").expect("byte descriptor");
+        let bytes_key = PrimaryKey::Bytes(vec![0, 1, 2, 255]);
+        let canonical = canonical_primary_key(&bytes_descriptor, &bytes_key).expect("byte key");
+        assert!(matches!(canonical, CanonicalPrimaryKey::Borrowed(_)));
+        assert_eq!(canonical.as_bytes(), [0, 1, 2, 255]);
+        let PrimaryKey::Bytes(bytes_value) = &bytes_key else {
+            unreachable!();
+        };
+        assert_eq!(canonical.as_bytes().as_ptr(), bytes_value.as_ptr());
+
+        let mut integer_definition = definition();
+        integer_definition.name = "IntegerDocuments".to_owned();
+        integer_definition.fields[0].value_type = ValueType::Int64;
+        catalog
+            .create(&integer_definition, "create-integer-keys")
+            .expect("create integer collection");
+        let integer_descriptor = catalog.get("IntegerDocuments").expect("integer descriptor");
+        let integer_key = PrimaryKey::Int64(-42);
+        let canonical =
+            canonical_primary_key(&integer_descriptor, &integer_key).expect("integer key");
+        assert!(matches!(canonical, CanonicalPrimaryKey::Int64(_)));
+        assert_eq!(canonical.as_bytes(), &(-42_i64).to_le_bytes());
+    }
 
     fn definition() -> CollectionDefinition {
         CollectionDefinition {

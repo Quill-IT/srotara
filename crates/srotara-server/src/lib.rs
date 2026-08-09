@@ -2,6 +2,7 @@
 
 pub mod config;
 mod data_dir;
+mod resp;
 mod security;
 mod service;
 
@@ -45,9 +46,18 @@ pub enum ServerError {
     /// The gRPC socket could not be bound.
     #[error("unable to bind gRPC listener: {0}")]
     Bind(#[source] std::io::Error),
+    /// The optional RESP3 socket could not be bound.
+    #[error("unable to bind RESP3 listener: {0}")]
+    RespBind(#[source] std::io::Error),
+    /// The optional RESP3 adapter failed.
+    #[error("RESP3 listener failed: {0}")]
+    Resp(#[source] std::io::Error),
     /// The gRPC server failed.
     #[error("gRPC server failed: {0}")]
     Transport(#[from] tonic::transport::Error),
+    /// The fixed point-read worker pool could not be started.
+    #[error("unable to start point-read workers: {0}")]
+    PointReadWorkers(#[source] std::io::Error),
     /// The readiness discovery file could not be managed.
     #[error("ready-file operation failed: {0}")]
     ReadyFile(#[source] std::io::Error),
@@ -78,6 +88,7 @@ struct ReadyFile<'a> {
     grpc_tls: bool,
     admin_grpc_address: Option<String>,
     admin_grpc_tls: bool,
+    resp_address: Option<String>,
     process_id: u32,
     commit: &'a str,
     target: &'a str,
@@ -112,6 +123,20 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         .map(TcpListener::local_addr)
         .transpose()
         .map_err(ServerError::Bind)?;
+    let resp_listener = if let Some(address) = config.resp_listen {
+        Some(
+            TcpListener::bind(address)
+                .await
+                .map_err(ServerError::RespBind)?,
+        )
+    } else {
+        None
+    };
+    let resp_local_address = resp_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()
+        .map_err(ServerError::RespBind)?;
     let data_tls = prepare_tls(&config.source.grpc.tls)?;
     let admin_tls = config
         .source
@@ -185,8 +210,13 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
             performance_sample_rate: config.source.performance.sample_rate,
             max_bulk_items: config.source.security.max_bulk_items,
             max_bulk_bytes: config.source.security.max_bulk_bytes,
+            point_read_workers: config.source.performance.point_read_workers,
+            point_read_queue_capacity: config.source.performance.point_read_queue_capacity,
+            point_read_batch_size: config.source.performance.point_read_batch_size,
+            point_read_stream_capacity: config.source.performance.point_read_stream_capacity,
         },
-    );
+    )
+    .map_err(ServerError::PointReadWorkers)?;
     let flush_interval = Duration::from_millis(config.source.storage.flush_interval_ms);
     let flush_engines = if partition_engines.is_empty() {
         vec![Arc::clone(&document_engine)]
@@ -221,7 +251,13 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
     state.mark_ready();
 
     if let Some(path) = &config.source.ready_file {
-        publish_ready_file(path, &config, local_address, admin_local_address)?;
+        publish_ready_file(
+            path,
+            &config,
+            local_address,
+            admin_local_address,
+            resp_local_address,
+        )?;
     }
 
     info!(
@@ -231,6 +267,7 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         grpc_tls = config.source.grpc.tls.enabled,
         admin_listener = admin_local_address.is_some(),
         admin_grpc_tls = config.source.admin_grpc.as_ref().is_some_and(|grpc| grpc.tls.enabled),
+        resp_address = resp_local_address.map(|address| address.to_string()),
         data_directory_locked = !data_lock.path().as_os_str().is_empty(),
         api_version = srotara_api::API_VERSION,
         storage_format_version = srotara_api::STORAGE_FORMAT_VERSION,
@@ -239,40 +276,55 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
 
     let ready_file = config.source.ready_file.clone();
     let reflection = config.source.security.reflection_enabled;
-    let serve_result = if let (Some(admin_listener), Some(admin_grpc)) =
-        (admin_listener, config.source.admin_grpc.clone())
-    {
-        let data = serve_data_listener(
-            listener,
-            state.clone(),
-            config.source.grpc.clone(),
-            data_tls,
-            authenticator.clone(),
-            shutdown_rx.clone(),
-            reflection,
-        );
-        let admin = serve_admin_listener(
-            admin_listener,
-            state.clone(),
-            admin_grpc,
-            admin_tls,
-            authenticator,
-            shutdown_rx,
-            reflection,
-        );
-        tokio::try_join!(data, admin).map(|_| ())
-    } else {
-        serve_combined_listener(
-            listener,
-            state.clone(),
-            config.source.grpc.clone(),
-            data_tls,
-            authenticator,
-            shutdown_rx,
-            reflection,
-        )
-        .await
+    let resp_config = config.source.resp.clone();
+    let resp_shutdown = shutdown_rx.clone();
+    let grpc_future = async {
+        if let (Some(admin_listener), Some(admin_grpc)) =
+            (admin_listener, config.source.admin_grpc.clone())
+        {
+            let data = serve_data_listener(
+                listener,
+                state.clone(),
+                config.source.grpc.clone(),
+                data_tls,
+                authenticator.clone(),
+                shutdown_rx.clone(),
+                reflection,
+            );
+            let admin = serve_admin_listener(
+                admin_listener,
+                state.clone(),
+                admin_grpc,
+                admin_tls,
+                authenticator,
+                shutdown_rx,
+                reflection,
+            );
+            tokio::try_join!(data, admin).map(|_| ())
+        } else {
+            serve_combined_listener(
+                listener,
+                state.clone(),
+                config.source.grpc.clone(),
+                data_tls,
+                authenticator,
+                shutdown_rx,
+                reflection,
+            )
+            .await
+        }
     };
+    let serve_result =
+        if let (Some(resp_listener), Some(resp_config)) = (resp_listener, resp_config) {
+            tokio::select! {
+                result = grpc_future => result.map_err(ServerError::Transport),
+                result = resp::serve(resp_listener, state.clone(), resp_config, resp_shutdown) => {
+                    result.map_err(ServerError::Resp)
+                }
+            }
+        } else {
+            grpc_future.await.map_err(ServerError::Transport)
+        };
 
     state.mark_not_ready();
     flush_task.abort();
@@ -284,7 +336,7 @@ pub async fn serve(config: ValidatedConfig) -> Result<(), ServerError> {
         remove_ready_file(path);
     }
     info!(event = "server_stopped", "server shut down cleanly");
-    serve_result.map_err(ServerError::Transport)
+    serve_result
 }
 
 async fn serve_data_listener(
@@ -573,6 +625,7 @@ fn publish_ready_file(
     config: &ValidatedConfig,
     address: SocketAddr,
     admin_address: Option<SocketAddr>,
+    resp_address: Option<SocketAddr>,
 ) -> Result<(), ServerError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(ServerError::ReadyFile)?;
@@ -593,6 +646,7 @@ fn publish_ready_file(
             .admin_grpc
             .as_ref()
             .is_some_and(|grpc| grpc.tls.enabled),
+        resp_address: resp_address.map(|address| address.to_string()),
         process_id: std::process::id(),
         commit: env!("SROTARA_BUILD_COMMIT"),
         target: env!("SROTARA_BUILD_TARGET"),

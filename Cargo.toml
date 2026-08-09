@@ -43,6 +43,7 @@ bytes = "1.10.1"
 chrono = { version = "0.4.41", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5.42", features = ["derive"] }
 crc32c = "0.6.8"
+crossbeam-channel = "0.5.16"
 fs2 = "0.4.3"
 futures-util = "0.3.31"
 hdrhistogram = "7.5.4"
@@ -55,13 +56,14 @@ memmap2 = "0.9.8"
 prost = "0.14.1"
 rand = "0.9.2"
 rand_chacha = "0.9.0"
+roaring = "=0.11.2"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.142"
 serde_yaml = "0.9.34"
 sha2 = "0.10.9"
 tempfile = "3.20.0"
 thiserror = "2.0.12"
-tokio = { version = "1.47.1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1.17", features = ["net"] }
 tokio-postgres = "0.7"
 tonic = { version = "0.14.1", features = ["tls-ring"] }

@@ -13,7 +13,8 @@ use srotara_api::v1::collection_service_client::CollectionServiceClient;
 use srotara_api::v1::document_service_client::DocumentServiceClient;
 use srotara_api::v1::lifecycle_service_client::LifecycleServiceClient;
 use srotara_api::v1::{
-    GetServerInfoRequest, ListCollectionsRequest, PutDocumentItem, ShutdownRequest,
+    GetInt64FieldsLookup, GetInt64FieldsOpen, GetInt64FieldsRequest, GetServerInfoRequest,
+    ListCollectionsRequest, PutDocumentItem, ShutdownRequest, get_int64_fields_request,
 };
 use srotara_testkit::server_binary;
 use tempfile::TempDir;
@@ -367,6 +368,46 @@ async fn production_tls_mtls_roles_listener_quota_and_redaction() -> Result<(), 
         .await
         .expect_err("principal quota must be enforced");
     assert_eq!(quota_denied.code(), Code::ResourceExhausted);
+
+    let point_stream_items = || {
+        tokio_stream::iter([
+            GetInt64FieldsRequest {
+                item: Some(get_int64_fields_request::Item::Open(GetInt64FieldsOpen {
+                    collection: "missing".to_owned(),
+                    field_id: 0,
+                })),
+            },
+            GetInt64FieldsRequest {
+                item: Some(get_int64_fields_request::Item::Lookup(
+                    GetInt64FieldsLookup {
+                        sequence: 1,
+                        key: 1,
+                    },
+                )),
+            },
+        ])
+    };
+    let mut point_reads = DocumentServiceClient::new(data_channel.clone());
+    assert_eq!(
+        point_reads
+            .get_int64_fields(Request::new(point_stream_items()))
+            .await
+            .expect_err("unauthenticated point stream must fail")
+            .code(),
+        Code::Unauthenticated
+    );
+    let mut authorized_stream = point_reads
+        .get_int64_fields(authenticated(point_stream_items(), READER_TOKEN))
+        .await?
+        .into_inner();
+    let missing_collection = authorized_stream
+        .message()
+        .await?
+        .ok_or("authorized point stream ended early")?;
+    assert_eq!(
+        missing_collection.error.ok_or("typed stream error")?.code,
+        srotara_api::v1::ErrorCode::CollectionNotFound as i32
+    );
 
     let mut documents = DocumentServiceClient::new(mtls_channel);
     let mut stream = documents

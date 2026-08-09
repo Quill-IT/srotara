@@ -150,6 +150,35 @@ The current mapped delta is checked first, followed by immutable generations fro
 newest to oldest. A tombstone terminates lookup. Document IDs never change for a
 key and are never reused.
 
+### Allocation-free point-read key view
+
+The public boundary retains typed `STRING`, `INT64`, and `BYTES` primary keys. A
+single-key read passes a non-owning canonical byte view into the primary index:
+
+- `STRING` and `BYTES` borrow the request-owned contiguous bytes;
+- `INT64` uses its deterministic eight-byte little-endian encoding in a stack value;
+- mutation and batch paths may continue to own canonical bytes where their lifetime
+  crosses an immediate lookup.
+
+This follows RocksDB's use of a non-owning `Slice` for caller-owned key bytes and
+Abseil's heterogeneous lookup pattern, both of which avoid constructing a temporary
+owning key solely to perform a read. Aerospike likewise accepts typed string, integer,
+or blob user keys and derives a fixed digest for constant-time primary access.
+
+Primary sources:
+
+- [RocksDB basic operations and `Slice`](https://github.com/facebook/rocksdb/wiki/Basic-Operations)
+- [Abseil containers and heterogeneous lookup](https://abseil.io/docs/cpp/guides/container)
+- [Aerospike key design](https://aerospike.com/docs/develop/data-modeling/key-design)
+
+The selected change removes one temporary allocation from an ordinary point read
+without changing hashing, the per-collection seed, exact-key collision verification,
+the persisted V1 format, or partition routing. A direct-address integer format was
+not selected for this step because it would require a new density contract and file
+format, would amplify sparse key spaces, and cannot replace the required generic
+`STRING`/`BYTES` path. A B+tree remains rejected for exact-key V1 reads because it
+adds ordered traversal without serving a required range operation.
+
 ### Sealing and backpressure
 
 Seal before any mapped log/table capacity, 70% load, or 64-probe bound is exceeded.

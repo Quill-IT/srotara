@@ -393,6 +393,7 @@ The P0 data service must provide:
 PutDocument
 PutDocuments
 GetDocument
+GetInt64Fields
 DeleteDocument
 BatchGetDocuments
 QueryDocuments
@@ -411,6 +412,7 @@ ExecuteQueryBatch
 | DOC-008 | P0 | Batch requests must have configured item and byte limits. | Oversized batches fail before allocating memory proportional to the claimed size. |
 | DOC-009 | P0 | Single-document writes must be atomic; P0 does not require atomicity across a batch. | Batch responses report success or failure per item. |
 | DOC-010 | P0 | Reads must pin a mapping-safe read view for the duration of the operation. | A query never uses an unmapped file or an uncommitted/mismatched record; P0 does not promise historical MVCC snapshot results during concurrent mutations. |
+| DOC-011 | P0 | A long-lived INT64 point-read stream must bind one collection and field, correlate every lookup, preserve typed per-item errors, and remain bounded under a slow producer or consumer. | The public gRPC integration test covers hits, misses, malformed stream order, cancellation, arrays, authentication, and restart without rebuilding heap-native indexes. |
 
 ### 9.1 Bulk ingestion
 

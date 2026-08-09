@@ -1,8 +1,11 @@
 .git
 .github
+.codex
 .venv
 artifacts
 benchmark-results
+deliverables
 target
+tmp
 work
 **/*.log

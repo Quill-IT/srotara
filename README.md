@@ -24,6 +24,8 @@ source.
 - Mmap-native recovery logs, bounded primary deltas, immutable primary indexes, and dense
   document-ID tables
 - Unary and streaming gRPC put, get, batch-get, and delete operations
+- Fixed, bounded point-read workers with pipelined bidirectional gRPC reads and stage metrics
+- Optional development-only RESP3 point reads through `GET`, `HGET`, or `SROTARA.GETINT64`
 - Cache-async visible/durable sequences, background flush, valid-prefix crash recovery, and basic
   sealing
 - Loopback-only plaintext development listener
@@ -71,6 +73,12 @@ cargo run --locked --bin srotara-server -- --config config/srotara.example.yaml
 
 The example binds only to `127.0.0.1`. Plaintext listeners on non-loopback interfaces are
 rejected. Send `Ctrl+C` for graceful shutdown.
+
+For Redis-client experiments, uncomment `resp` in the development configuration. The adapter
+accepts RESP3 array/bulk-string commands such as `GET products:42:0`; the segments are collection,
+integer key, and stable field ID. It is bounded, preserves pipelined reply order, and uses the same
+storage dispatcher as gRPC. It is not a general Redis implementation and is rejected in production
+mode until transport authentication is defined.
 
 Production starts from `config/srotara.production.example.yaml` and requires TLS, authentication,
 an administrator identity, and a distinct administration listener. See

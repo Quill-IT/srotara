@@ -18,6 +18,8 @@ validation, explain counters, and the public gRPC query boundary.
   validation.
 - `AND` evaluates smallest sets first; `OR` unions candidates; `NOT` subtracts from the
   generation's live-document universe.
+- Transient query candidates stay in a tree below 4,096 IDs, promote to Roaring at the threshold,
+  and demote after selective intersections. Canonical postings remain mmap-native.
 - Replacements, deletes, expiration, and stale postings are filtered by current record metadata and
   a full predicate recheck before a document is returned.
 - Query expressions are limited to 32 levels and 1,024 nodes. Candidates are capped at ten million

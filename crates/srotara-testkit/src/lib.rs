@@ -29,6 +29,8 @@ pub struct TestServerOptions {
     pub mode: String,
     /// Listener, normally loopback port zero.
     pub listen: String,
+    /// Optional development RESP3 listener, normally loopback port zero.
+    pub resp_listen: Option<String>,
     /// Optional data directory shared deliberately by a lock test.
     pub data_dir: Option<PathBuf>,
     /// Maximum decoded message size.
@@ -37,6 +39,8 @@ pub struct TestServerOptions {
     pub recovery_log_bytes: usize,
     /// Mapped primary-delta bytes for active test collections.
     pub primary_delta_bytes: usize,
+    /// Background flush interval used by the child server.
+    pub flush_interval_ms: u64,
     /// Immutable generation count that triggers background compaction.
     pub compaction_generation_trigger: usize,
     /// Maximum active immutable bytes admitted by one compaction.
@@ -84,10 +88,12 @@ impl Default for TestServerOptions {
             config_version: 1,
             mode: "development".to_owned(),
             listen: "127.0.0.1:0".to_owned(),
+            resp_listen: None,
             data_dir: None,
             max_decoding_message_bytes: 65_536,
             recovery_log_bytes: 4 * 1024 * 1024,
             primary_delta_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 10,
             compaction_generation_trigger: 8,
             compaction_max_input_bytes: 16 * 1024 * 1024 * 1024,
             compaction_memory_budget_bytes: 256 * 1024 * 1024,
@@ -111,6 +117,8 @@ struct TestConfig<'a> {
     node_id: &'a str,
     data_dir: &'a Path,
     grpc: GrpcConfig<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resp: Option<RespConfig<'a>>,
     storage: StorageConfig,
     performance: PerformanceConfig,
     shutdown_grace_ms: u64,
@@ -129,6 +137,14 @@ struct GrpcConfig<'a> {
     max_concurrent_requests: usize,
     request_timeout_ms: u64,
     tls: TlsConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct RespConfig<'a> {
+    listen: &'a str,
+    max_connections: usize,
+    max_command_bytes: usize,
+    max_pipeline_depth: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +188,8 @@ pub struct ReadyState {
     pub node_id: String,
     /// Actual OS-assigned gRPC address.
     pub grpc_address: String,
+    /// Actual OS-assigned RESP3 address when the adapter is enabled.
+    pub resp_address: Option<String>,
     /// Server process ID.
     pub process_id: u32,
     /// Source commit.
@@ -275,6 +293,7 @@ impl TestServer {
                 api_version: 0,
                 node_id: String::new(),
                 grpc_address: String::new(),
+                resp_address: None,
                 process_id: 0,
                 commit: String::new(),
                 target: String::new(),
@@ -459,10 +478,16 @@ pub fn write_config(
             request_timeout_ms: 30_000,
             tls: TlsConfig { enabled: false },
         },
+        resp: options.resp_listen.as_deref().map(|listen| RespConfig {
+            listen,
+            max_connections: 128,
+            max_command_bytes: 4_096,
+            max_pipeline_depth: 128,
+        }),
         storage: StorageConfig {
             recovery_log_bytes: options.recovery_log_bytes,
             primary_delta_bytes: options.primary_delta_bytes,
-            flush_interval_ms: 10,
+            flush_interval_ms: options.flush_interval_ms,
             compaction_generation_trigger: options.compaction_generation_trigger,
             compaction_max_input_bytes: options.compaction_max_input_bytes,
             compaction_memory_budget_bytes: options.compaction_memory_budget_bytes,

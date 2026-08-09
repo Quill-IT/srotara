@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -7,16 +8,23 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use hdrhistogram::Histogram;
 use serde::Serialize;
 use srotara_api::v1 as api;
+use srotara_api::v1::collection_service_client::CollectionServiceClient;
 use srotara_api::v1::document_service_client::DocumentServiceClient;
 use srotara_api::v1::query_service_client::QueryServiceClient;
 use thiserror::Error;
-use tokio::sync::Barrier;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Barrier, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls, Statement};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
@@ -34,6 +42,8 @@ enum BackendSelection {
 #[serde(rename_all = "kebab-case")]
 enum Workload {
     ItemKey,
+    ItemKeyFast,
+    ItemKeyStream,
     ItemString,
     ItemRange,
     PlanningScreen,
@@ -43,6 +53,8 @@ impl Workload {
     const fn name(self) -> &'static str {
         match self {
             Self::ItemKey => "item-key",
+            Self::ItemKeyFast => "item-key-fast",
+            Self::ItemKeyStream => "item-key-stream",
             Self::ItemString => "item-string",
             Self::ItemRange => "item-range",
             Self::PlanningScreen => "planning-screen",
@@ -55,6 +67,7 @@ impl Workload {
 enum Path {
     Srotara,
     SrotaraBatch,
+    SrotaraResp,
     Postgresql,
     PostgresqlSequential,
     PostgresqlSetBased,
@@ -65,6 +78,7 @@ impl Path {
         match self {
             Self::Srotara => "srotara",
             Self::SrotaraBatch => "srotara-batch",
+            Self::SrotaraResp => "srotara-resp3",
             Self::Postgresql => "postgresql",
             Self::PostgresqlSequential => "postgresql-sequential",
             Self::PostgresqlSetBased => "postgresql-set-based",
@@ -72,7 +86,7 @@ impl Path {
     }
 
     const fn is_srotara(self) -> bool {
-        matches!(self, Self::Srotara | Self::SrotaraBatch)
+        matches!(self, Self::Srotara | Self::SrotaraBatch | Self::SrotaraResp)
     }
 }
 
@@ -82,6 +96,9 @@ struct Arguments {
     /// Srotara gRPC endpoint, for example http://127.0.0.1:7777.
     #[arg(long)]
     srotara_endpoint: String,
+    /// Optional RESP3 endpoint, for example 127.0.0.1:6380.
+    #[arg(long)]
+    resp_endpoint: Option<String>,
     /// PostgreSQL connection string. Prefer SROTARA_SCM_POSTGRES_DSN to keep secrets off argv.
     #[arg(long)]
     postgres_dsn: Option<String>,
@@ -106,9 +123,12 @@ struct Arguments {
     repetitions: u32,
     #[arg(long, default_value_t = 256)]
     batch_size: usize,
+    /// Outstanding requests allowed per bidirectional point-read stream.
+    #[arg(long, default_value_t = 4)]
+    pipeline_depth: usize,
     #[arg(long, default_value = "workspace")]
     server_commit: String,
-    #[arg(long, default_value = "windows-4cpu-16gb")]
+    #[arg(long, default_value = "caller-provided-unspecified")]
     resource_profile: String,
     #[arg(long)]
     output: PathBuf,
@@ -128,6 +148,8 @@ enum CompareError {
     InvalidEndpoint(#[from] tonic::codegen::http::uri::InvalidUri),
     #[error("unable to connect to Srotara: {0}")]
     SrotaraConnect(#[from] tonic::transport::Error),
+    #[error("Srotara profiling request failed: {0}")]
+    SrotaraStatus(#[from] tonic::Status),
     #[error("PostgreSQL operation failed: {0}")]
     Postgres(#[from] tokio_postgres::Error),
     #[error("worker task failed: {0}")]
@@ -154,6 +176,107 @@ struct WorkerResult {
     latency: Histogram<u64>,
 }
 
+struct Int64FieldStream {
+    requests: mpsc::Sender<api::GetInt64FieldsRequest>,
+    responses: tonic::Streaming<api::GetInt64FieldsResponse>,
+}
+
+struct RespPointStream {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl RespPointStream {
+    async fn connect(endpoint: &str) -> Option<Self> {
+        let socket = TcpStream::connect(endpoint).await.ok()?;
+        socket.set_nodelay(true).ok()?;
+        let (reader, writer) = socket.into_split();
+        Some(Self {
+            reader: BufReader::new(reader),
+            writer,
+        })
+    }
+
+    async fn send_lookup(&mut self, key: i64) -> bool {
+        let encoded = format!("SCMItemMember:{key}:3");
+        let command = format!("*2\r\n$3\r\nGET\r\n${}\r\n{encoded}\r\n", encoded.len());
+        self.writer.write_all(command.as_bytes()).await.is_ok()
+    }
+
+    async fn receive(&mut self, expected: i64) -> bool {
+        let mut line = Vec::with_capacity(32);
+        self.reader.read_until(b'\n', &mut line).await.is_ok()
+            && line == format!(":{expected}\r\n").as_bytes()
+    }
+
+    async fn lookup(&mut self, key: i64) -> bool {
+        self.send_lookup(key).await && self.receive(key).await
+    }
+}
+
+impl Int64FieldStream {
+    async fn open(
+        documents: &mut DocumentServiceClient<Channel>,
+        pipeline_depth: usize,
+    ) -> Option<Self> {
+        let (requests, receiver) = mpsc::channel(pipeline_depth.saturating_add(1));
+        requests
+            .send(api::GetInt64FieldsRequest {
+                item: Some(api::get_int64_fields_request::Item::Open(
+                    api::GetInt64FieldsOpen {
+                        collection: "SCMItemMember".to_owned(),
+                        field_id: 3,
+                    },
+                )),
+            })
+            .await
+            .ok()?;
+        let responses = documents
+            .get_int64_fields(ReceiverStream::new(receiver))
+            .await
+            .ok()?
+            .into_inner();
+        Some(Self {
+            requests,
+            responses,
+        })
+    }
+
+    async fn lookup(&mut self, sequence: u64, key: i64) -> bool {
+        if !self.send_lookup(sequence, key).await {
+            return false;
+        }
+        self.receive()
+            .await
+            .is_some_and(|response| response_matches(&response, sequence, key))
+    }
+
+    async fn send_lookup(&self, sequence: u64, key: i64) -> bool {
+        self.requests
+            .send(api::GetInt64FieldsRequest {
+                item: Some(api::get_int64_fields_request::Item::Lookup(
+                    api::GetInt64FieldsLookup { sequence, key },
+                )),
+            })
+            .await
+            .is_ok()
+    }
+
+    async fn receive(&mut self) -> Option<api::GetInt64FieldsResponse> {
+        self.responses.message().await.ok().flatten()
+    }
+}
+
+fn response_matches(response: &api::GetInt64FieldsResponse, sequence: u64, key: i64) -> bool {
+    response.sequence == sequence
+        && response.key == key
+        && response.error.is_none()
+        && matches!(
+            response.value.as_ref().and_then(|value| value.kind.as_ref()),
+            Some(api::field_value::Kind::Int64Value(value)) if *value == key
+        )
+}
+
 #[derive(Debug, Serialize)]
 struct Report {
     schema_version: u32,
@@ -165,6 +288,7 @@ struct Report {
     dataset: Dataset,
     method: Method,
     endpoints: Endpoints,
+    srotara_profile: Option<SrotaraProfile>,
     measurements: Vec<Measurement>,
     summaries: Vec<Summary>,
 }
@@ -191,6 +315,7 @@ struct Dataset {
 struct Method {
     load_model: &'static str,
     workers: usize,
+    pipeline_depth: usize,
     srotara_channels: usize,
     postgres_connections: usize,
     duration_seconds: u64,
@@ -210,8 +335,121 @@ struct Method {
 #[derive(Debug, Serialize)]
 struct Endpoints {
     srotara: String,
+    resp3: Option<String>,
     srotara_server_commit: String,
     postgresql: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SrotaraProfile {
+    mapped_bytes_before: u64,
+    mapped_bytes_after: u64,
+    mapped_file_count_before: u64,
+    mapped_file_count_after: u64,
+    performance_delta: Option<EngineProfile>,
+}
+
+#[derive(Debug, Serialize)]
+struct EngineProfile {
+    sample_rate: u64,
+    sampled_key_reads: u64,
+    sampled_queries: u64,
+    collection_lookup_ns: u64,
+    key_encoding_ns: u64,
+    primary_lookup_ns: u64,
+    primary_generation_probes: u64,
+    record_validation_ns: u64,
+    record_loading_ns: u64,
+    serialization_ns: u64,
+    sampled_dispatches: u64,
+    dispatch_queue_ns: u64,
+    dispatch_execution_ns: u64,
+    state_lock_wait_ns: u64,
+    state_lock_hold_ns: u64,
+    field_decode_ns: u64,
+    record_bytes_read: u64,
+    bytes_checksummed: u64,
+    fields_decoded: u64,
+    point_read_batches: u64,
+    point_read_items: u64,
+    point_read_queue_ns: u64,
+    point_read_execution_ns: u64,
+    point_read_response_wait_ns: u64,
+    point_read_largest_batch: u64,
+    point_read_rejected: u64,
+}
+
+impl EngineProfile {
+    fn delta_from(&self, before: &Self) -> Self {
+        Self {
+            sample_rate: self.sample_rate,
+            sampled_key_reads: self
+                .sampled_key_reads
+                .saturating_sub(before.sampled_key_reads),
+            sampled_queries: self.sampled_queries.saturating_sub(before.sampled_queries),
+            collection_lookup_ns: self
+                .collection_lookup_ns
+                .saturating_sub(before.collection_lookup_ns),
+            key_encoding_ns: self.key_encoding_ns.saturating_sub(before.key_encoding_ns),
+            primary_lookup_ns: self
+                .primary_lookup_ns
+                .saturating_sub(before.primary_lookup_ns),
+            primary_generation_probes: self
+                .primary_generation_probes
+                .saturating_sub(before.primary_generation_probes),
+            record_validation_ns: self
+                .record_validation_ns
+                .saturating_sub(before.record_validation_ns),
+            record_loading_ns: self
+                .record_loading_ns
+                .saturating_sub(before.record_loading_ns),
+            serialization_ns: self
+                .serialization_ns
+                .saturating_sub(before.serialization_ns),
+            sampled_dispatches: self
+                .sampled_dispatches
+                .saturating_sub(before.sampled_dispatches),
+            dispatch_queue_ns: self
+                .dispatch_queue_ns
+                .saturating_sub(before.dispatch_queue_ns),
+            dispatch_execution_ns: self
+                .dispatch_execution_ns
+                .saturating_sub(before.dispatch_execution_ns),
+            state_lock_wait_ns: self
+                .state_lock_wait_ns
+                .saturating_sub(before.state_lock_wait_ns),
+            state_lock_hold_ns: self
+                .state_lock_hold_ns
+                .saturating_sub(before.state_lock_hold_ns),
+            field_decode_ns: self.field_decode_ns.saturating_sub(before.field_decode_ns),
+            record_bytes_read: self
+                .record_bytes_read
+                .saturating_sub(before.record_bytes_read),
+            bytes_checksummed: self
+                .bytes_checksummed
+                .saturating_sub(before.bytes_checksummed),
+            fields_decoded: self.fields_decoded.saturating_sub(before.fields_decoded),
+            point_read_batches: self
+                .point_read_batches
+                .saturating_sub(before.point_read_batches),
+            point_read_items: self
+                .point_read_items
+                .saturating_sub(before.point_read_items),
+            point_read_queue_ns: self
+                .point_read_queue_ns
+                .saturating_sub(before.point_read_queue_ns),
+            point_read_execution_ns: self
+                .point_read_execution_ns
+                .saturating_sub(before.point_read_execution_ns),
+            point_read_response_wait_ns: self
+                .point_read_response_wait_ns
+                .saturating_sub(before.point_read_response_wait_ns),
+            point_read_largest_batch: self.point_read_largest_batch,
+            point_read_rejected: self
+                .point_read_rejected
+                .saturating_sub(before.point_read_rejected),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -275,6 +513,11 @@ async fn run() -> Result<(), CompareError> {
     validate_arguments(&arguments)?;
     let postgres_dsn = postgres_dsn(&arguments)?;
     let paths = selected_paths(&arguments);
+    let srotara_profile_before = if paths.iter().any(|path| path.is_srotara()) {
+        Some(capture_srotara_profile(&arguments.srotara_endpoint).await?)
+    } else {
+        None
+    };
     let mut measurements = Vec::new();
 
     for workload in &arguments.workloads {
@@ -316,6 +559,22 @@ async fn run() -> Result<(), CompareError> {
         }
     }
 
+    let srotara_profile = match srotara_profile_before {
+        Some(before) => {
+            let after = capture_srotara_profile(&arguments.srotara_endpoint).await?;
+            Some(SrotaraProfile {
+                mapped_bytes_before: before.mapped_bytes_before,
+                mapped_bytes_after: after.mapped_bytes_before,
+                mapped_file_count_before: before.mapped_file_count_before,
+                mapped_file_count_after: after.mapped_file_count_before,
+                performance_delta: match (before.performance_delta, after.performance_delta) {
+                    (Some(before), Some(after)) => Some(after.delta_from(&before)),
+                    _ => None,
+                },
+            })
+        }
+        None => None,
+    };
     let report = Report {
         schema_version: 1,
         benchmark: "scm-native-postgresql-srotara-comparison",
@@ -345,8 +604,13 @@ async fn run() -> Result<(), CompareError> {
             deterministic_seed: 20_260_801,
         },
         method: Method {
-            load_model: "closed-loop-one-outstanding-request-per-worker",
+            load_model: if arguments.pipeline_depth == 1 {
+                "closed-loop-one-outstanding-request-per-worker"
+            } else {
+                "closed-loop-bounded-pipeline-per-worker"
+            },
             workers: arguments.workers,
+            pipeline_depth: arguments.pipeline_depth,
             srotara_channels: arguments.workers,
             postgres_connections: arguments.workers,
             duration_seconds: arguments.duration_seconds,
@@ -354,19 +618,21 @@ async fn run() -> Result<(), CompareError> {
             repetitions: arguments.repetitions,
             batch_size: arguments.batch_size,
             projection_fields: ["item_id"],
-            srotara_response_format: "typed-protobuf",
+            srotara_response_format: "typed Protobuf, INT64 unary, or INT64 bidirectional stream",
             correctness: "every timed response decoded and checked against deterministic expectations",
             connection_setup_timed: false,
             response_decoding_timed: true,
-            srotara_server_constraints: "provided orchestrator: four Tokio workers, CPU affinity 0-3, 16 GiB process limit; standalone callers must verify",
-            postgresql_server_constraints: "host service defaults; this client does not change PostgreSQL CPU or memory limits",
-            comparison_scope: "matched native application paths; server resource envelopes are recorded but not equalized",
+            srotara_server_constraints: "caller-provided; verify against the recorded resource profile",
+            postgresql_server_constraints: "caller-provided; verify against the recorded resource profile",
+            comparison_scope: "matched native application paths; verify both server envelopes against the recorded resource profile",
         },
         endpoints: Endpoints {
             srotara: arguments.srotara_endpoint.clone(),
+            resp3: arguments.resp_endpoint.clone(),
             srotara_server_commit: arguments.server_commit.clone(),
             postgresql: postgres_dsn.as_deref().map(redact_postgres_dsn),
         },
+        srotara_profile,
         summaries: summaries(&measurements),
         measurements,
     };
@@ -379,6 +645,48 @@ async fn run() -> Result<(), CompareError> {
     Ok(())
 }
 
+async fn capture_srotara_profile(endpoint: &str) -> Result<SrotaraProfile, CompareError> {
+    let mut collections = CollectionServiceClient::connect(endpoint.to_owned()).await?;
+    let status = collections
+        .get_storage_status(api::GetStorageStatusRequest {})
+        .await?
+        .into_inner();
+    Ok(SrotaraProfile {
+        mapped_bytes_before: status.mapped_bytes,
+        mapped_bytes_after: status.mapped_bytes,
+        mapped_file_count_before: status.mapped_file_count,
+        mapped_file_count_after: status.mapped_file_count,
+        performance_delta: status.engine_performance.map(|performance| EngineProfile {
+            sample_rate: performance.sample_rate,
+            sampled_key_reads: performance.sampled_key_reads,
+            sampled_queries: performance.sampled_queries,
+            collection_lookup_ns: performance.collection_lookup_ns,
+            key_encoding_ns: performance.key_encoding_ns,
+            primary_lookup_ns: performance.primary_lookup_ns,
+            primary_generation_probes: performance.primary_generation_probes,
+            record_validation_ns: performance.record_validation_ns,
+            record_loading_ns: performance.record_loading_ns,
+            serialization_ns: performance.serialization_ns,
+            sampled_dispatches: performance.sampled_dispatches,
+            dispatch_queue_ns: performance.dispatch_queue_ns,
+            dispatch_execution_ns: performance.dispatch_execution_ns,
+            state_lock_wait_ns: performance.state_lock_wait_ns,
+            state_lock_hold_ns: performance.state_lock_hold_ns,
+            field_decode_ns: performance.field_decode_ns,
+            record_bytes_read: performance.record_bytes_read,
+            bytes_checksummed: performance.bytes_checksummed,
+            fields_decoded: performance.fields_decoded,
+            point_read_batches: performance.point_read_batches,
+            point_read_items: performance.point_read_items,
+            point_read_queue_ns: performance.point_read_queue_ns,
+            point_read_execution_ns: performance.point_read_execution_ns,
+            point_read_response_wait_ns: performance.point_read_response_wait_ns,
+            point_read_largest_batch: performance.point_read_largest_batch,
+            point_read_rejected: performance.point_read_rejected,
+        }),
+    })
+}
+
 fn validate_arguments(arguments: &Arguments) -> Result<(), CompareError> {
     if arguments.records == 0
         || arguments.workers == 0
@@ -387,6 +695,8 @@ fn validate_arguments(arguments: &Arguments) -> Result<(), CompareError> {
         || arguments.repetitions == 0
         || arguments.batch_size == 0
         || arguments.batch_size > 1_024
+        || arguments.pipeline_depth == 0
+        || arguments.pipeline_depth > 4_096
         || u64::try_from(arguments.batch_size).unwrap_or(u64::MAX) > arguments.records
         || arguments.workloads.is_empty()
     {
@@ -417,6 +727,9 @@ fn selected_paths(arguments: &Arguments) -> Vec<Path> {
         BackendSelection::Both | BackendSelection::Srotara
     ) {
         paths.extend([Path::Srotara, Path::SrotaraBatch]);
+        if arguments.resp_endpoint.is_some() {
+            paths.push(Path::SrotaraResp);
+        }
     }
     if matches!(
         arguments.backend,
@@ -433,6 +746,10 @@ fn selected_paths(arguments: &Arguments) -> Vec<Path> {
 
 const fn path_supports(path: Path, workload: Workload) -> bool {
     match workload {
+        Workload::ItemKeyFast => matches!(path, Path::Srotara),
+        Workload::ItemKeyStream => {
+            matches!(path, Path::Srotara | Path::SrotaraResp | Path::Postgresql)
+        }
         Workload::PlanningScreen => matches!(
             path,
             Path::SrotaraBatch | Path::PostgresqlSequential | Path::PostgresqlSetBased
@@ -480,6 +797,19 @@ async fn run_srotara_worker(
 ) -> WorkerResult {
     let mut documents = DocumentServiceClient::new(channel.clone());
     let mut queries = QueryServiceClient::new(channel);
+    let mut point_stream = if workload == Workload::ItemKeyStream && path == Path::Srotara {
+        Int64FieldStream::open(&mut documents, arguments.pipeline_depth).await
+    } else {
+        None
+    };
+    let mut resp_stream = if workload == Workload::ItemKeyStream && path == Path::SrotaraResp {
+        match arguments.resp_endpoint.as_deref() {
+            Some(endpoint) => RespPointStream::connect(endpoint).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let stride = u64::try_from(arguments.workers).unwrap_or(1).max(1);
     let mut sequence = u64::try_from(worker_index).unwrap_or(0);
     let warmup_deadline = Instant::now() + Duration::from_secs(arguments.warmup_seconds);
@@ -492,6 +822,8 @@ async fn run_srotara_worker(
             sequence,
             &mut documents,
             &mut queries,
+            point_stream.as_mut(),
+            resp_stream.as_mut(),
         )
         .await
         {
@@ -500,6 +832,22 @@ async fn run_srotara_worker(
         sequence = sequence.saturating_add(stride);
     }
     barrier.wait().await;
+    if workload == Workload::ItemKeyStream {
+        return match (path, point_stream.as_mut(), resp_stream.as_mut()) {
+            (Path::Srotara, Some(stream), _) => {
+                run_pipelined_srotara_stream(&arguments, stream, sequence, stride, warmup_errors)
+                    .await
+            }
+            (Path::SrotaraResp, _, Some(stream)) => {
+                run_pipelined_resp_stream(&arguments, stream, sequence, stride, warmup_errors).await
+            }
+            _ => {
+                let mut result = empty_worker_result();
+                result.warmup_errors = warmup_errors.saturating_add(1);
+                result
+            }
+        };
+    }
     let deadline = Instant::now() + Duration::from_secs(arguments.duration_seconds);
     let mut result = empty_worker_result();
     result.warmup_errors = warmup_errors;
@@ -512,6 +860,8 @@ async fn run_srotara_worker(
             sequence,
             &mut documents,
             &mut queries,
+            point_stream.as_mut(),
+            resp_stream.as_mut(),
         )
         .await;
         let _ = result.latency.record(duration_us(started.elapsed()).max(1));
@@ -527,6 +877,90 @@ async fn run_srotara_worker(
     result
 }
 
+async fn run_pipelined_resp_stream(
+    arguments: &Arguments,
+    stream: &mut RespPointStream,
+    mut sequence: u64,
+    stride: u64,
+    warmup_errors: u64,
+) -> WorkerResult {
+    let deadline = Instant::now() + Duration::from_secs(arguments.duration_seconds);
+    let mut result = empty_worker_result();
+    result.warmup_errors = warmup_errors;
+    let mut in_flight = VecDeque::<(i64, Instant)>::with_capacity(arguments.pipeline_depth);
+    while Instant::now() < deadline || !in_flight.is_empty() {
+        while Instant::now() < deadline && in_flight.len() < arguments.pipeline_depth {
+            let item_id = deterministic_item(sequence, arguments.records);
+            let key = i64::try_from(item_id).unwrap_or(i64::MAX);
+            let started = Instant::now();
+            if !stream.send_lookup(key).await {
+                result.errors = result.errors.saturating_add(1);
+                return result;
+            }
+            in_flight.push_back((key, started));
+            sequence = sequence.saturating_add(stride);
+        }
+        let Some((key, started)) = in_flight.pop_front() else {
+            break;
+        };
+        let succeeded = stream.receive(key).await;
+        let _ = result.latency.record(duration_us(started.elapsed()).max(1));
+        result.completed = result.completed.saturating_add(1);
+        result.logical_lookups = result.logical_lookups.saturating_add(1);
+        if !succeeded {
+            result.errors = result.errors.saturating_add(1);
+        }
+    }
+    result
+}
+
+async fn run_pipelined_srotara_stream(
+    arguments: &Arguments,
+    stream: &mut Int64FieldStream,
+    mut sequence: u64,
+    stride: u64,
+    warmup_errors: u64,
+) -> WorkerResult {
+    let deadline = Instant::now() + Duration::from_secs(arguments.duration_seconds);
+    let mut result = empty_worker_result();
+    result.warmup_errors = warmup_errors;
+    let mut in_flight = HashMap::<u64, (i64, Instant)>::with_capacity(arguments.pipeline_depth);
+    while Instant::now() < deadline || !in_flight.is_empty() {
+        while Instant::now() < deadline && in_flight.len() < arguments.pipeline_depth {
+            let item_id = deterministic_item(sequence, arguments.records);
+            let key = i64::try_from(item_id).unwrap_or(i64::MAX);
+            let started = Instant::now();
+            if !stream.send_lookup(sequence, key).await {
+                result.errors = result.errors.saturating_add(1);
+                return result;
+            }
+            in_flight.insert(sequence, (key, started));
+            sequence = sequence.saturating_add(stride);
+        }
+        let Some(response) = stream.receive().await else {
+            result.errors = result
+                .errors
+                .saturating_add(u64::try_from(in_flight.len()).unwrap_or(u64::MAX));
+            return result;
+        };
+        result.completed = result.completed.saturating_add(1);
+        result.logical_lookups = result.logical_lookups.saturating_add(1);
+        match in_flight.remove(&response.sequence) {
+            Some((key, started)) => {
+                let _ = result.latency.record(duration_us(started.elapsed()).max(1));
+                if !response_matches(&response, response.sequence, key) {
+                    result.errors = result.errors.saturating_add(1);
+                }
+            }
+            None => {
+                result.errors = result.errors.saturating_add(1);
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn srotara_operation(
     arguments: &Arguments,
     workload: Workload,
@@ -534,6 +968,8 @@ async fn srotara_operation(
     sequence: u64,
     documents: &mut DocumentServiceClient<Channel>,
     queries: &mut QueryServiceClient<Channel>,
+    point_stream: Option<&mut Int64FieldStream>,
+    resp_stream: Option<&mut RespPointStream>,
 ) -> bool {
     let item_id = deterministic_item(sequence, arguments.records);
     match (workload, path) {
@@ -551,6 +987,39 @@ async fn srotara_operation(
                 .ok()
                 .and_then(|response| typed_item_id(response.into_inner().typed_document))
                 == i64::try_from(item_id).ok()
+        }
+        (Workload::ItemKeyFast, Path::Srotara) => {
+            let expected = i64::try_from(item_id).unwrap_or(i64::MAX);
+            documents
+                .get_int64_field(api::GetInt64FieldRequest {
+                    collection: "SCMItemMember".to_owned(),
+                    key: expected,
+                    field_id: 3,
+                })
+                .await
+                .ok()
+                .map(tonic::Response::into_inner)
+                .is_some_and(|response| {
+                    response.key == expected
+                        && matches!(
+                            response.value.and_then(|value| value.kind),
+                            Some(api::field_value::Kind::Int64Value(value)) if value == expected
+                        )
+                })
+        }
+        (Workload::ItemKeyStream, Path::Srotara) => {
+            let expected = i64::try_from(item_id).unwrap_or(i64::MAX);
+            match point_stream {
+                Some(stream) => stream.lookup(sequence, expected).await,
+                None => false,
+            }
+        }
+        (Workload::ItemKeyStream, Path::SrotaraResp) => {
+            let expected = i64::try_from(item_id).unwrap_or(i64::MAX);
+            match resp_stream {
+                Some(stream) => stream.lookup(expected).await,
+                None => false,
+            }
         }
         (Workload::ItemString, Path::Srotara) => {
             let request = query_request(
@@ -684,6 +1153,10 @@ async fn run_postgres_worker(
         sequence = sequence.saturating_add(stride);
     }
     barrier.wait().await;
+    if workload == Workload::ItemKeyStream && path == Path::Postgresql {
+        return run_pipelined_postgres_key(&arguments, &worker, sequence, stride, warmup_errors)
+            .await;
+    }
     let deadline = Instant::now() + Duration::from_secs(arguments.duration_seconds);
     let mut result = empty_worker_result();
     result.warmup_errors = warmup_errors;
@@ -703,6 +1176,46 @@ async fn run_postgres_worker(
     result
 }
 
+async fn run_pipelined_postgres_key(
+    arguments: &Arguments,
+    worker: &PostgresWorker,
+    mut sequence: u64,
+    stride: u64,
+    warmup_errors: u64,
+) -> WorkerResult {
+    let deadline = Instant::now() + Duration::from_secs(arguments.duration_seconds);
+    let mut result = empty_worker_result();
+    result.warmup_errors = warmup_errors;
+    let mut in_flight = FuturesUnordered::new();
+    while Instant::now() < deadline || !in_flight.is_empty() {
+        while Instant::now() < deadline && in_flight.len() < arguments.pipeline_depth {
+            let item_id =
+                i64::try_from(deterministic_item(sequence, arguments.records)).unwrap_or(i64::MAX);
+            let client = &worker.client;
+            let statement = &worker.key;
+            let started = Instant::now();
+            in_flight.push(async move {
+                let succeeded = client
+                    .query_one(statement, &[&item_id])
+                    .await
+                    .is_ok_and(|row| row.get::<_, i64>(0) == item_id);
+                (succeeded, started)
+            });
+            sequence = sequence.saturating_add(stride);
+        }
+        let Some((succeeded, started)) = in_flight.next().await else {
+            break;
+        };
+        let _ = result.latency.record(duration_us(started.elapsed()).max(1));
+        result.completed = result.completed.saturating_add(1);
+        result.logical_lookups = result.logical_lookups.saturating_add(1);
+        if !succeeded {
+            result.errors = result.errors.saturating_add(1);
+        }
+    }
+    result
+}
+
 async fn postgres_operation(
     arguments: &Arguments,
     workload: Workload,
@@ -713,7 +1226,7 @@ async fn postgres_operation(
     let item_id =
         i64::try_from(deterministic_item(sequence, arguments.records)).unwrap_or(i64::MAX);
     match (workload, path) {
-        (Workload::ItemKey, Path::Postgresql) => worker
+        (Workload::ItemKey | Workload::ItemKeyStream, Path::Postgresql) => worker
             .client
             .query_one(&worker.key, &[&item_id])
             .await
@@ -878,6 +1391,10 @@ fn summaries(measurements: &[Measurement]) -> Vec<Summary> {
     let combinations = [
         (Workload::ItemKey, Path::Srotara),
         (Workload::ItemKey, Path::Postgresql),
+        (Workload::ItemKeyFast, Path::Srotara),
+        (Workload::ItemKeyStream, Path::Srotara),
+        (Workload::ItemKeyStream, Path::SrotaraResp),
+        (Workload::ItemKeyStream, Path::Postgresql),
         (Workload::ItemString, Path::Srotara),
         (Workload::ItemString, Path::Postgresql),
         (Workload::ItemRange, Path::Srotara),
@@ -1050,7 +1567,11 @@ fn typed_item_id(document: Option<api::TypedDocument>) -> Option<i64> {
 const fn logical_lookups(arguments: &Arguments, workload: Workload) -> u64 {
     match workload {
         Workload::PlanningScreen => arguments.batch_size as u64,
-        Workload::ItemKey | Workload::ItemString | Workload::ItemRange => 1,
+        Workload::ItemKey
+        | Workload::ItemKeyFast
+        | Workload::ItemKeyStream
+        | Workload::ItemString
+        | Workload::ItemRange => 1,
     }
 }
 

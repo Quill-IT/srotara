@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
+use std::time::Instant as StdInstant;
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate};
+use crossbeam_channel::{Receiver as BlockingReceiver, Sender as BlockingSender, TrySendError};
 use futures_util::{Stream, StreamExt, stream};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -31,7 +34,7 @@ use srotara_functions::{
 };
 use srotara_query::{ComparisonOperator, Expression, QueryBound, QueryValue};
 use srotara_storage::{RecordCardinality, RecordValueType, RecordView};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
@@ -54,6 +57,176 @@ pub(crate) struct ServiceLimits {
     pub performance_sample_rate: u64,
     pub max_bulk_items: usize,
     pub max_bulk_bytes: usize,
+    pub point_read_workers: usize,
+    pub point_read_queue_capacity: usize,
+    pub point_read_batch_size: usize,
+    pub point_read_stream_capacity: usize,
+}
+
+#[derive(Debug, Default)]
+struct PointReadMetrics {
+    batches: AtomicU64,
+    items: AtomicU64,
+    queue_ns: AtomicU64,
+    execution_ns: AtomicU64,
+    response_wait_ns: AtomicU64,
+    largest_batch: AtomicU64,
+    rejected: AtomicU64,
+}
+
+#[derive(Debug)]
+struct PointReadOutput {
+    item: Result<api::GetInt64FieldsResponse, Status>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+#[derive(Debug)]
+struct PointReadJob {
+    engine: Arc<DocumentEngine>,
+    collection: Arc<str>,
+    field_id: u16,
+    sequence: u64,
+    key: i64,
+    enqueued: StdInstant,
+    request_id: Arc<str>,
+    output: mpsc::Sender<PointReadOutput>,
+    permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug)]
+struct PointReadDispatcherInner {
+    sender: BlockingSender<PointReadJob>,
+    stop: Arc<AtomicBool>,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    metrics: Arc<PointReadMetrics>,
+}
+
+impl Drop for PointReadDispatcherInner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let workers = self
+            .workers
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for worker in workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PointReadDispatcher {
+    inner: Arc<PointReadDispatcherInner>,
+}
+
+impl PointReadDispatcher {
+    fn new(
+        worker_count: usize,
+        queue_capacity: usize,
+        batch_size: usize,
+    ) -> Result<Self, std::io::Error> {
+        let (sender, receiver) = crossbeam_channel::bounded(queue_capacity);
+        let stop = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(PointReadMetrics::default());
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let receiver = receiver.clone();
+            let stop = Arc::clone(&stop);
+            let metrics = Arc::clone(&metrics);
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("srotara-point-read-{index}"))
+                    .spawn(move || point_read_worker(receiver, stop, metrics, batch_size))?,
+            );
+        }
+        Ok(Self {
+            inner: Arc::new(PointReadDispatcherInner {
+                sender,
+                stop,
+                workers: Mutex::new(workers),
+                metrics,
+            }),
+        })
+    }
+
+    fn submit(&self, job: PointReadJob) -> Result<(), PointReadJob> {
+        match self.inner.sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+                self.inner.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+                Err(job)
+            }
+        }
+    }
+}
+
+fn point_read_worker(
+    receiver: BlockingReceiver<PointReadJob>,
+    stop: Arc<AtomicBool>,
+    metrics: Arc<PointReadMetrics>,
+    batch_size: usize,
+) {
+    let mut batch = Vec::with_capacity(batch_size);
+    while !stop.load(Ordering::Acquire) {
+        let first = match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(job) => job,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        };
+        batch.push(first);
+        while batch.len() < batch_size {
+            match receiver.try_recv() {
+                Ok(job) => batch.push(job),
+                Err(_) => break,
+            }
+        }
+        let processed = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        let mut queue_ns = 0_u64;
+        let mut execution_ns = 0_u64;
+        let mut response_wait_ns = 0_u64;
+        for job in batch.drain(..) {
+            let execution_started = StdInstant::now();
+            queue_ns = queue_ns
+                .saturating_add(duration_ns(execution_started.duration_since(job.enqueued)));
+            let value = job
+                .engine
+                .get_int64_field(&job.collection, job.key, job.field_id);
+            let item = match value {
+                Ok(value) => Ok(api::GetInt64FieldsResponse {
+                    sequence: job.sequence,
+                    key: job.key,
+                    value: Some(api_field_value(value)),
+                    error: None,
+                }),
+                Err(error) => Ok(api::GetInt64FieldsResponse {
+                    sequence: job.sequence,
+                    key: job.key,
+                    value: None,
+                    error: Some(engine_error_detail(error, &job.request_id)),
+                }),
+            };
+            execution_ns = execution_ns.saturating_add(duration_ns(execution_started.elapsed()));
+            let response_started = StdInstant::now();
+            let _ = job.output.blocking_send(PointReadOutput {
+                item,
+                _permit: Some(job.permit),
+            });
+            response_wait_ns =
+                response_wait_ns.saturating_add(duration_ns(response_started.elapsed()));
+        }
+        metrics.batches.fetch_add(1, Ordering::Relaxed);
+        metrics.items.fetch_add(processed, Ordering::Relaxed);
+        metrics.queue_ns.fetch_add(queue_ns, Ordering::Relaxed);
+        metrics
+            .execution_ns
+            .fetch_add(execution_ns, Ordering::Relaxed);
+        metrics
+            .response_wait_ns
+            .fetch_add(response_wait_ns, Ordering::Relaxed);
+        metrics
+            .largest_batch
+            .fetch_max(processed, Ordering::Relaxed);
+    }
 }
 
 /// Shared state for lifecycle and engine public services.
@@ -81,6 +254,8 @@ pub struct ServiceState {
     maintenance_operations: Arc<Mutex<HashMap<String, api::StorageMaintenanceOperation>>>,
     max_bulk_items: usize,
     max_bulk_bytes: usize,
+    point_reads: PointReadDispatcher,
+    point_read_stream_capacity: usize,
     cluster: Option<Arc<ClusterRuntime>>,
 }
 
@@ -110,8 +285,13 @@ impl ServiceState {
         cluster_config: Option<ClusterConfig>,
         cluster_client_tls: Option<ClientTlsConfig>,
         limits: ServiceLimits,
-    ) -> Self {
+    ) -> Result<Self, std::io::Error> {
         let global_batch_parallelism = query_config.global_batch_parallelism;
+        let point_reads = PointReadDispatcher::new(
+            limits.point_read_workers,
+            limits.point_read_queue_capacity,
+            limits.point_read_batch_size,
+        )?;
         let cluster = cluster_config.map(|config| {
             Arc::new(ClusterRuntime {
                 topology: Arc::new(config.topology),
@@ -124,7 +304,7 @@ impl ServiceState {
                 client_tls: cluster_client_tls,
             })
         });
-        Self {
+        Ok(Self {
             node_id: Arc::from(node_id),
             ready: Arc::new(AtomicBool::new(false)),
             shutdown,
@@ -147,8 +327,10 @@ impl ServiceState {
             maintenance_operations: Arc::new(Mutex::new(HashMap::new())),
             max_bulk_items: limits.max_bulk_items,
             max_bulk_bytes: limits.max_bulk_bytes,
+            point_reads,
+            point_read_stream_capacity: limits.point_read_stream_capacity,
             cluster,
-        }
+        })
     }
 
     /// Marks the node ready after catalog recovery, listener bind, and health publication.
@@ -336,6 +518,63 @@ impl ServiceState {
                     true,
                 )
             })
+    }
+
+    pub(crate) async fn dispatch_int64_point_read(
+        &self,
+        collection: Arc<str>,
+        key: i64,
+        field_id: u16,
+        sequence: u64,
+        request_id: Arc<str>,
+    ) -> Result<api::GetInt64FieldsResponse, Status> {
+        let engine = self.engine_for_key(&PrimaryKey::Int64(key), &request_id)?;
+        let (output, mut response) = mpsc::channel(1);
+        let permit = Arc::new(Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                typed_status(
+                    Code::Unavailable,
+                    api::ErrorCode::PartitionUnavailable,
+                    "point-read response channel is unavailable",
+                    request_id.to_string(),
+                    true,
+                )
+            })?;
+        let job = PointReadJob {
+            engine,
+            collection,
+            field_id,
+            sequence,
+            key,
+            enqueued: StdInstant::now(),
+            request_id: Arc::clone(&request_id),
+            output,
+            permit,
+        };
+        if self.point_reads.submit(job).is_err() {
+            return Err(typed_status(
+                Code::ResourceExhausted,
+                api::ErrorCode::ResourceExhausted,
+                "point-read dispatcher is at capacity",
+                request_id.to_string(),
+                true,
+            ));
+        }
+        response
+            .recv()
+            .await
+            .ok_or_else(|| {
+                typed_status(
+                    Code::Unavailable,
+                    api::ErrorCode::PartitionUnavailable,
+                    "point-read worker stopped before producing a response",
+                    request_id.to_string(),
+                    true,
+                )
+            })?
+            .item
     }
 
     async fn keyed_engine_call<T, F>(
@@ -940,6 +1179,9 @@ impl LifecycleService for ServiceState {
                     "document-crud-v1".to_owned(),
                     "document-json-v1".to_owned(),
                     "document-typed-v1".to_owned(),
+                    "int64-field-fast-path-v1".to_owned(),
+                    "int64-field-stream-v1".to_owned(),
+                    "resp3-point-read-preview-v1".to_owned(),
                     "bulk-ingestion-v1".to_owned(),
                     "cache-async-v1".to_owned(),
                     "query-equality-boolean-v1".to_owned(),
@@ -1286,6 +1528,43 @@ impl CollectionService for ServiceState {
                     record_bytes_read: performance.record_bytes_read,
                     bytes_checksummed: performance.bytes_checksummed,
                     fields_decoded: performance.fields_decoded,
+                    point_read_batches: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .batches
+                        .load(Ordering::Relaxed),
+                    point_read_items: self.point_reads.inner.metrics.items.load(Ordering::Relaxed),
+                    point_read_queue_ns: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .queue_ns
+                        .load(Ordering::Relaxed),
+                    point_read_execution_ns: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .execution_ns
+                        .load(Ordering::Relaxed),
+                    point_read_response_wait_ns: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .response_wait_ns
+                        .load(Ordering::Relaxed),
+                    point_read_largest_batch: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .largest_batch
+                        .load(Ordering::Relaxed),
+                    point_read_rejected: self
+                        .point_reads
+                        .inner
+                        .metrics
+                        .rejected
+                        .load(Ordering::Relaxed),
                 }),
             },
             &request_id,
@@ -1572,6 +1851,8 @@ impl FunctionService for ServiceState {
 impl DocumentService for ServiceState {
     type PutDocumentsStream =
         Pin<Box<dyn Stream<Item = Result<api::PutDocumentResult, Status>> + Send + 'static>>;
+    type GetInt64FieldsStream =
+        Pin<Box<dyn Stream<Item = Result<api::GetInt64FieldsResponse, Status>> + Send + 'static>>;
 
     async fn put_document(
         &self,
@@ -1834,6 +2115,231 @@ impl DocumentService for ServiceState {
         let response = api_document(document, request_id.clone(), format, include_metadata)
             .map_err(|error| engine_status(error, &request_id))?;
         Ok(self.response(response, &request_id))
+    }
+
+    async fn get_int64_field(
+        &self,
+        request: Request<api::GetInt64FieldRequest>,
+    ) -> Result<Response<api::GetInt64FieldResponse>, Status> {
+        authorize(&request, Role::Reader, "document.get")?;
+        let request_id = self.request_id(&request);
+        let input = request.into_inner();
+        let field_id = u16::try_from(input.field_id).map_err(|_| {
+            typed_status(
+                Code::InvalidArgument,
+                api::ErrorCode::InvalidArgument,
+                "field ID is invalid",
+                request_id.clone(),
+                false,
+            )
+        })?;
+        let key = input.key;
+        let routing_key = PrimaryKey::Int64(key);
+        let collection = input.collection;
+        let value = self
+            .keyed_engine_call(&routing_key, &request_id, move |engine| {
+                engine.get_int64_field(&collection, key, field_id)
+            })
+            .await?;
+        Ok(self.response(
+            api::GetInt64FieldResponse {
+                key,
+                value: Some(api_field_value(value)),
+            },
+            &request_id,
+        ))
+    }
+
+    async fn get_int64_fields(
+        &self,
+        request: Request<tonic::Streaming<api::GetInt64FieldsRequest>>,
+    ) -> Result<Response<Self::GetInt64FieldsStream>, Status> {
+        authorize(&request, Role::Reader, "document.get_stream")?;
+        let request_id = self.request_id(&request);
+        let mut input = request.into_inner();
+        let state = self.clone();
+        let capacity = self.point_read_stream_capacity;
+        let (output_tx, mut output_rx) = mpsc::channel(capacity);
+        let permits = Arc::new(Semaphore::new(capacity));
+        let input_request_id: Arc<str> = Arc::from(request_id.clone());
+        tokio::spawn(async move {
+            let open = match input.message().await {
+                Ok(Some(api::GetInt64FieldsRequest {
+                    item: Some(api::get_int64_fields_request::Item::Open(open)),
+                })) => open,
+                Ok(Some(_)) => {
+                    let _ = output_tx
+                        .send(PointReadOutput {
+                            item: Err(typed_status(
+                                Code::InvalidArgument,
+                                api::ErrorCode::InvalidArgument,
+                                "integer field stream must begin with an open message",
+                                input_request_id.to_string(),
+                                false,
+                            )),
+                            _permit: None,
+                        })
+                        .await;
+                    return;
+                }
+                Ok(None) => {
+                    let _ = output_tx
+                        .send(PointReadOutput {
+                            item: Err(typed_status(
+                                Code::InvalidArgument,
+                                api::ErrorCode::InvalidArgument,
+                                "integer field stream is empty",
+                                input_request_id.to_string(),
+                                false,
+                            )),
+                            _permit: None,
+                        })
+                        .await;
+                    return;
+                }
+                Err(error) => {
+                    let _ = output_tx
+                        .send(PointReadOutput {
+                            item: Err(error),
+                            _permit: None,
+                        })
+                        .await;
+                    return;
+                }
+            };
+            if open.collection.is_empty() {
+                let _ = output_tx
+                    .send(PointReadOutput {
+                        item: Err(typed_status(
+                            Code::InvalidArgument,
+                            api::ErrorCode::InvalidArgument,
+                            "integer field stream collection is required",
+                            input_request_id.to_string(),
+                            false,
+                        )),
+                        _permit: None,
+                    })
+                    .await;
+                return;
+            }
+            let field_id = match u16::try_from(open.field_id) {
+                Ok(field_id) => field_id,
+                Err(_) => {
+                    let _ = output_tx
+                        .send(PointReadOutput {
+                            item: Err(typed_status(
+                                Code::InvalidArgument,
+                                api::ErrorCode::InvalidArgument,
+                                "field ID is invalid",
+                                input_request_id.to_string(),
+                                false,
+                            )),
+                            _permit: None,
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let collection: Arc<str> = Arc::from(open.collection);
+            let mut item_count = 0_u64;
+            loop {
+                let lookup = match input.message().await {
+                    Ok(Some(api::GetInt64FieldsRequest {
+                        item: Some(api::get_int64_fields_request::Item::Lookup(lookup)),
+                    })) => lookup,
+                    Ok(Some(_)) => {
+                        let _ = output_tx
+                            .send(PointReadOutput {
+                                item: Err(typed_status(
+                                    Code::InvalidArgument,
+                                    api::ErrorCode::InvalidArgument,
+                                    "integer field stream accepts exactly one open message",
+                                    input_request_id.to_string(),
+                                    false,
+                                )),
+                                _permit: None,
+                            })
+                            .await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = output_tx
+                            .send(PointReadOutput {
+                                item: Err(error),
+                                _permit: None,
+                            })
+                            .await;
+                        break;
+                    }
+                };
+                let permit = match Arc::clone(&permits).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                item_count = item_count.saturating_add(1);
+                let sequence = lookup.sequence;
+                let key = lookup.key;
+                let routing_key = PrimaryKey::Int64(key);
+                let engine = match state.engine_for_key(&routing_key, &input_request_id) {
+                    Ok(engine) => engine,
+                    Err(status) => {
+                        let _ = output_tx
+                            .send(PointReadOutput {
+                                item: Err(status),
+                                _permit: Some(permit),
+                            })
+                            .await;
+                        break;
+                    }
+                };
+                let job = PointReadJob {
+                    engine,
+                    collection: Arc::clone(&collection),
+                    field_id,
+                    sequence,
+                    key,
+                    enqueued: StdInstant::now(),
+                    request_id: Arc::clone(&input_request_id),
+                    output: output_tx.clone(),
+                    permit,
+                };
+                if let Err(job) = state.point_reads.submit(job) {
+                    let error = api_error_detail(
+                        api::ErrorCode::ResourceExhausted,
+                        "point-read dispatcher is at capacity",
+                        &input_request_id,
+                        true,
+                    );
+                    let _ = job
+                        .output
+                        .send(PointReadOutput {
+                            item: Ok(api::GetInt64FieldsResponse {
+                                sequence: job.sequence,
+                                key: job.key,
+                                value: None,
+                                error: Some(error),
+                            }),
+                            _permit: Some(job.permit),
+                        })
+                        .await;
+                }
+            }
+            info!(
+                request_id = input_request_id.as_ref(),
+                operation = "get_int64_fields",
+                item_count,
+                "stream_completed"
+            );
+        });
+        let output = async_stream::stream! {
+            while let Some(output) = output_rx.recv().await {
+                let PointReadOutput { item, _permit } = output;
+                yield item;
+                drop(_permit);
+            }
+        };
+        Ok(self.response(Box::pin(output), &request_id))
     }
 
     async fn batch_get_documents(

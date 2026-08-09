@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "benchmark": "srotara-int64-stream-dispatcher-pipeline-sweep",
+  "date": "2026-08-09",
+  "status": "complete",
+  "environment": {
+    "operating_system": "linux",
+    "architecture": "x86_64",
+    "container_runtime": "Docker Desktop Linux VM on Windows",
+    "cpus": 4,
+    "memory_bytes": 12884901888,
+    "performance_authority": "controlled-local-diagnostic"
+  },
+  "method": {
+    "records": 100000,
+    "workers": 16,
+    "warmup_seconds": 2,
+    "duration_seconds": 3,
+    "repetitions": 3,
+    "correctness": "every response correlated and decoded; zero errors",
+    "dataset_load_timed": false
+  },
+  "results": [
+    {
+      "pipeline_depth": 1,
+      "median_operations_per_second": 59868.0,
+      "median_p99_microseconds": 647,
+      "errors": 0
+    },
+    {
+      "pipeline_depth": 4,
+      "median_operations_per_second": 128502.0,
+      "median_p99_microseconds": 1653,
+      "errors": 0
+    },
+    {
+      "pipeline_depth": 8,
+      "median_operations_per_second": 154218.0,
+      "median_p99_microseconds": 4307,
+      "errors": 0
+    },
+    {
+      "pipeline_depth": 16,
+      "median_operations_per_second": 188429.0,
+      "median_p99_microseconds": 54687,
+      "errors": 0
+    },
+    {
+      "pipeline_depth": 32,
+      "median_operations_per_second": 266441.3333333333,
+      "median_p50_microseconds": 475,
+      "median_p95_microseconds": 2607,
+      "median_p99_microseconds": 62783,
+      "median_p999_microseconds": 68351,
+      "errors": 0,
+      "point_read_batches": 322640,
+      "point_read_items": 2747516,
+      "point_read_largest_batch": 32,
+      "point_read_rejected": 0
+    }
+  ],
+  "comparison": {
+    "prior_postgresql_18_operations_per_second": 83191.2,
+    "prior_postgresql_18_p99_microseconds": 547,
+    "recommended_pipeline_depth": 4,
+    "recommended_throughput_change_vs_postgresql_percent": 54.46,
+    "recommended_p99_multiple_vs_postgresql": 3.02
+  }
+}

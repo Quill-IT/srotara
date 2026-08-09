@@ -8,6 +8,8 @@ streaming ingestion, cache-async recovery, and basic immutable sealing.
 - Every V1 scalar and one-dimensional array type has a checked canonical encoding.
 - Flat JSON and typed Protobuf documents share the same schema validation and stored encoding.
 - STRING, INT64, and BYTES primary keys use seeded XXH3 open addressing with full-key verification.
+- Ordinary point reads borrow STRING/BYTES request storage and encode INT64 in an eight-byte stack
+  value, so canonical key preparation performs no heap allocation.
 - Inserts retain stable document IDs across replacement, sealing, restart, and deletion.
 - Recovery publishes a mutation frame by writing its length last. Restart accepts only the
   checksummed prefix and fails closed on interior corruption.
@@ -49,6 +51,12 @@ one million documents, 100,000 reads, and 16 read workers. Warm primary-key p99 
 
 Pull-request/native CI uses a 10,000-document cross-platform smoke profile; the million-document
 qualification result is retained separately with host and build details.
+
+The focused Windows `INT64` point-read diagnostic is retained in
+`benchmark-results/int64-primary-key-point-read-windows-local.md` with raw before/after JSON. Its
+stable one-client result showed +0.28% median throughput, unchanged p50/p95, +2.6% p99, and +0.2%
+p99.9 while removing one key-encoding allocation per read. These are local diagnostic results, not
+portable service-level claims.
 
 ## Phase boundary
 

@@ -7,11 +7,16 @@ use futures_util::StreamExt;
 use futures_util::future::try_join_all;
 use serde_json::Value;
 use srotara_api::v1 as api;
+use srotara_api::v1::collection_service_client::CollectionServiceClient;
 use srotara_api::v1::document_service_client::DocumentServiceClient;
 use srotara_catalog as catalog;
 use srotara_testkit::{TestServer, TestServerOptions};
 use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_stream::iter;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
 fn definition() -> catalog::CollectionDefinition {
@@ -147,6 +152,32 @@ fn string_key(value: &str) -> Option<api::PrimaryKey> {
     })
 }
 
+fn typed_field(name: &str, kind: api::field_value::Kind) -> api::TypedField {
+    api::TypedField {
+        name: name.to_owned(),
+        value: Some(api::FieldValue { kind: Some(kind) }),
+    }
+}
+
+fn int64_stream_open(collection: &str, field_id: u32) -> api::GetInt64FieldsRequest {
+    api::GetInt64FieldsRequest {
+        item: Some(api::get_int64_fields_request::Item::Open(
+            api::GetInt64FieldsOpen {
+                collection: collection.to_owned(),
+                field_id,
+            },
+        )),
+    }
+}
+
+fn int64_stream_lookup(sequence: u64, key: i64) -> api::GetInt64FieldsRequest {
+    api::GetInt64FieldsRequest {
+        item: Some(api::get_int64_fields_request::Item::Lookup(
+            api::GetInt64FieldsLookup { sequence, key },
+        )),
+    }
+}
+
 async fn client(server: &TestServer) -> DocumentServiceClient<tonic::transport::Channel> {
     DocumentServiceClient::connect(server.endpoint())
         .await
@@ -238,6 +269,44 @@ async fn typed_grpc_documents_support_non_string_keys_and_arrays() {
         Some(api::field_value::Kind::StringArray(values))
             if values.values == ["alpha", "beta"]
     ));
+    let fast = documents
+        .get_int64_field(api::GetInt64FieldRequest {
+            collection: "TypedDocuments".to_owned(),
+            key: 42,
+            field_id: 0,
+        })
+        .await
+        .expect("integer field fast path")
+        .into_inner();
+    assert_eq!(fast.key, 42);
+    assert!(matches!(
+        fast.value.and_then(|value| value.kind),
+        Some(api::field_value::Kind::Int64Value(42))
+    ));
+    assert_eq!(
+        documents
+            .get_int64_field(api::GetInt64FieldRequest {
+                collection: "TypedDocuments".to_owned(),
+                key: 404,
+                field_id: 0,
+            })
+            .await
+            .expect_err("fast-path miss")
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        documents
+            .get_int64_field(api::GetInt64FieldRequest {
+                collection: "TypedDocuments".to_owned(),
+                key: 42,
+                field_id: u32::MAX,
+            })
+            .await
+            .expect_err("invalid field ID")
+            .code(),
+        Code::InvalidArgument
+    );
 
     let batch = documents
         .batch_get_documents(api::BatchGetDocumentsRequest {
@@ -316,7 +385,285 @@ async fn typed_grpc_documents_support_non_string_keys_and_arrays() {
             .len(),
         2
     );
+    let recovered_fast = documents
+        .get_int64_field(api::GetInt64FieldRequest {
+            collection: "TypedDocuments".to_owned(),
+            key: 42,
+            field_id: 1,
+        })
+        .await
+        .expect("fast path after restart")
+        .into_inner();
+    assert!(matches!(
+        recovered_fast.value.and_then(|value| value.kind),
+        Some(api::field_value::Kind::StringArray(values))
+            if values.values == ["alpha", "beta"]
+    ));
     restarted.shutdown().await.expect("restart shutdown");
+}
+
+#[tokio::test]
+async fn int64_field_stream_correlates_errors_cancels_and_restarts() {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
+        collections: vec![typed_definition()],
+        ..TestServerOptions::default()
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
+    let mut documents = client(&server).await;
+    documents
+        .put_document(api::PutDocumentRequest {
+            collection: "TypedDocuments".to_owned(),
+            document: Some(api::DocumentInput {
+                representation: Some(api::document_input::Representation::Typed(
+                    api::TypedDocument {
+                        fields: vec![
+                            typed_field("id", api::field_value::Kind::Int64Value(42)),
+                            typed_field(
+                                "labels",
+                                api::field_value::Kind::StringArray(api::StringArray {
+                                    values: vec!["alpha".to_owned(), "beta".to_owned()],
+                                }),
+                            ),
+                        ],
+                    },
+                )),
+            }),
+            expiration: None,
+        })
+        .await
+        .expect("typed put");
+
+    let requests = vec![
+        int64_stream_open("TypedDocuments", 0),
+        int64_stream_lookup(10, 42),
+        int64_stream_lookup(11, 404),
+    ];
+    let results = documents
+        .get_int64_fields(iter(requests))
+        .await
+        .expect("open stream")
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(results.len(), 2);
+    let by_sequence = results
+        .iter()
+        .map(|result| {
+            let result = result.as_ref().expect("stream item");
+            (result.sequence, result)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let hit = by_sequence.get(&10).expect("stream hit");
+    assert_eq!((hit.sequence, hit.key), (10, 42));
+    assert!(matches!(
+        hit.value.as_ref().and_then(|value| value.kind.as_ref()),
+        Some(api::field_value::Kind::Int64Value(42))
+    ));
+    let miss = by_sequence.get(&11).expect("stream miss");
+    assert_eq!((miss.sequence, miss.key), (11, 404));
+    assert_eq!(
+        miss.error.as_ref().expect("typed miss").code,
+        api::ErrorCode::DocumentNotFound as i32
+    );
+
+    let mut invalid = documents
+        .get_int64_fields(iter([int64_stream_lookup(1, 42)]))
+        .await
+        .expect("response stream")
+        .into_inner();
+    assert_eq!(
+        invalid
+            .message()
+            .await
+            .expect_err("lookup before open")
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let (sender, receiver) = mpsc::channel(2);
+    sender
+        .send(int64_stream_open("TypedDocuments", 1))
+        .await
+        .expect("send open");
+    sender
+        .send(int64_stream_lookup(12, 42))
+        .await
+        .expect("send lookup");
+    let mut cancellable = documents
+        .get_int64_fields(ReceiverStream::new(receiver))
+        .await
+        .expect("cancellable stream")
+        .into_inner();
+    let labels = cancellable
+        .message()
+        .await
+        .expect("stream result")
+        .expect("stream result");
+    assert!(matches!(
+        labels.value.and_then(|value| value.kind),
+        Some(api::field_value::Kind::StringArray(values))
+            if values.values == ["alpha", "beta"]
+    ));
+    drop(cancellable);
+    drop(sender);
+    documents
+        .get_int64_field(api::GetInt64FieldRequest {
+            collection: "TypedDocuments".to_owned(),
+            key: 42,
+            field_id: 0,
+        })
+        .await
+        .expect("server remains stable after cancellation");
+    server.shutdown().await.expect("shutdown");
+
+    let restarted = TestServer::start(options).await.expect("restart");
+    let mut documents = client(&restarted).await;
+    let recovered = documents
+        .get_int64_fields(iter([
+            int64_stream_open("TypedDocuments", 0),
+            int64_stream_lookup(13, 42),
+        ]))
+        .await
+        .expect("recovered stream")
+        .into_inner()
+        .message()
+        .await
+        .expect("recovered response")
+        .expect("recovered hit");
+    assert!(matches!(
+        recovered.value.and_then(|value| value.kind),
+        Some(api::field_value::Kind::Int64Value(42))
+    ));
+    restarted.shutdown().await.expect("restart shutdown");
+}
+
+#[tokio::test]
+async fn resp3_pipeline_uses_real_point_read_dispatcher_and_survives_restart() {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
+        resp_listen: Some("127.0.0.1:0".to_owned()),
+        collections: vec![typed_definition()],
+        ..TestServerOptions::default()
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
+    let mut documents = client(&server).await;
+    documents
+        .put_document(api::PutDocumentRequest {
+            collection: "TypedDocuments".to_owned(),
+            document: Some(api::DocumentInput {
+                representation: Some(api::document_input::Representation::Typed(
+                    api::TypedDocument {
+                        fields: vec![
+                            typed_field("id", api::field_value::Kind::Int64Value(42)),
+                            typed_field(
+                                "labels",
+                                api::field_value::Kind::StringArray(api::StringArray {
+                                    values: vec!["alpha".to_owned()],
+                                }),
+                            ),
+                        ],
+                    },
+                )),
+            }),
+            expiration: None,
+        })
+        .await
+        .expect("typed put");
+
+    let resp_address = server
+        .ready_state()
+        .resp_address
+        .as_deref()
+        .expect("RESP3 ready address");
+    let mut socket = TcpStream::connect(resp_address)
+        .await
+        .expect("RESP3 connect");
+    let mut pipeline = Vec::new();
+    for index in 0..64 {
+        let key = if index % 2 == 0 {
+            "TypedDocuments:42:0"
+        } else {
+            "TypedDocuments:404:0"
+        };
+        pipeline.extend_from_slice(&resp_command(&["GET", key]));
+    }
+    socket
+        .write_all(&pipeline)
+        .await
+        .expect("write RESP3 pipeline");
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    for index in 0..64 {
+        line.clear();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read RESP3 result");
+        assert_eq!(line, if index % 2 == 0 { ":42\r\n" } else { "_\r\n" });
+    }
+    reader
+        .get_mut()
+        .write_all(&resp_command(&["HGET", "TypedDocuments:42", "0"]))
+        .await
+        .expect("write HGET");
+    line.clear();
+    reader.read_line(&mut line).await.expect("read HGET");
+    assert_eq!(line, ":42\r\n");
+
+    let endpoint = server.endpoint();
+    let status = CollectionServiceClient::connect(endpoint)
+        .await
+        .expect("collection client")
+        .get_storage_status(api::GetStorageStatusRequest {})
+        .await
+        .expect("storage status")
+        .into_inner()
+        .engine_performance
+        .expect("performance metrics");
+    assert!(status.point_read_items >= 65);
+    assert!(status.point_read_batches > 0);
+    assert!(status.point_read_largest_batch > 0);
+    assert_eq!(status.point_read_rejected, 0);
+    drop(reader);
+    server.shutdown().await.expect("shutdown");
+
+    let restarted = TestServer::start(options).await.expect("restart");
+    let address = restarted
+        .ready_state()
+        .resp_address
+        .as_deref()
+        .expect("restarted RESP3 address");
+    let mut socket = TcpStream::connect(address).await.expect("reconnect RESP3");
+    socket
+        .write_all(&resp_command(&[
+            "SROTARA.GETINT64",
+            "TypedDocuments",
+            "42",
+            "0",
+        ]))
+        .await
+        .expect("write native command");
+    let mut reader = BufReader::new(socket);
+    line.clear();
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read recovered value");
+    assert_eq!(line, ":42\r\n");
+    restarted.shutdown().await.expect("restart shutdown");
+}
+
+fn resp_command(arguments: &[&str]) -> Vec<u8> {
+    let mut command = format!("*{}\r\n", arguments.len()).into_bytes();
+    for argument in arguments {
+        command.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
+        command.extend_from_slice(argument.as_bytes());
+        command.extend_from_slice(b"\r\n");
+    }
+    command
 }
 
 #[tokio::test]

@@ -16,15 +16,18 @@ srotara-engine.workspace = true
 srotara-query.workspace = true
 srotara-storage.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 hdrhistogram.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tokio-postgres.workspace = true
 tonic.workspace = true
 uuid.workspace = true
@@ -53,6 +56,14 @@ path = "src/bin/catalog_load.rs"
 [[bin]]
 name = "primary-layout-bench"
 path = "src/bin/primary_layout_bench.rs"
+
+[[bin]]
+name = "integer-primary-bench"
+path = "src/bin/integer_primary_bench.rs"
+
+[[bin]]
+name = "integer-set-bench"
+path = "src/bin/integer_set_bench.rs"
 
 [[bin]]
 name = "wasm-predicate-load"

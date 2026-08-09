@@ -56,12 +56,20 @@ compaction removes them.
 Boolean execution orders `AND` children by estimated cardinality, performs sorted intersection,
 union, and live-universe difference, and enforces a configured candidate ceiling.
 
+Transient Boolean candidate state is adaptive. Sets below 4,096 document IDs remain a
+`BTreeSet<u64>` to preserve selective-query latency. At 4,096 IDs they promote to a bounded
+`RoaringTreemap`; intersection results demote when their cardinality falls below the threshold.
+The request-state bitmap is never canonical storage, never survives the request, and remains
+bounded by the query candidate ceiling. Immutable posting files continue to use Srotara's validated
+mmap format rather than a heap serialization owned by a dependency.
+
 ## Consequences
 
 - Exact lookup does not scan immutable record segments.
 - Selective active-generation lookup does not scan or decode unrelated current records.
 - Full-key/value verification prevents hash or prefix collisions.
 - Large complements remain proportional to the live universe and are explicitly resource-bounded.
+- Large Boolean combinations use bitmap set algebra without penalizing small selective postings.
 - The Phase 3 builder uses a bounded heap budget while sealing. Exceeding it applies write
   backpressure instead of allowing unbounded allocation.
 - Cluster routing remains above this local index. Posting document IDs are collection-local and

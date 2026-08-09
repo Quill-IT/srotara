@@ -4,6 +4,11 @@ WORKDIR /source
 COPY . .
 RUN cargo build --release --locked -p srotara-server --bin srotara-server
 
+FROM build AS benchmark
+RUN cargo test --release --locked -p srotara-benchmarks --test scm_native --no-run
+ENTRYPOINT ["cargo"]
+CMD ["test", "--release", "-p", "srotara-benchmarks", "--test", "scm_native", "--", "--nocapture"]
+
 FROM debian:bookworm-slim AS runtime
 RUN groupadd --system --gid 65532 srotara \
     && useradd --system --uid 65532 --gid 65532 --home-dir /nonexistent --shell /usr/sbin/nologin srotara \

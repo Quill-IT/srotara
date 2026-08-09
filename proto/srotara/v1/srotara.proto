@@ -26,6 +26,8 @@ service DocumentService {
   rpc PutDocument(PutDocumentRequest) returns (DocumentResponse);
   rpc PutDocuments(stream PutDocumentItem) returns (stream PutDocumentResult);
   rpc GetDocument(GetDocumentRequest) returns (DocumentResponse);
+  rpc GetInt64Field(GetInt64FieldRequest) returns (GetInt64FieldResponse);
+  rpc GetInt64Fields(stream GetInt64FieldsRequest) returns (stream GetInt64FieldsResponse);
   rpc BatchGetDocuments(BatchGetDocumentsRequest) returns (BatchGetDocumentsResponse);
   rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
 }
@@ -369,6 +371,13 @@ message EnginePerformanceMetrics {
   uint64 record_bytes_read = 22;
   uint64 bytes_checksummed = 23;
   uint64 fields_decoded = 24;
+  uint64 point_read_batches = 25;
+  uint64 point_read_items = 26;
+  uint64 point_read_queue_ns = 27;
+  uint64 point_read_execution_ns = 28;
+  uint64 point_read_response_wait_ns = 29;
+  uint64 point_read_largest_batch = 30;
+  uint64 point_read_rejected = 31;
 }
 
 enum NullValue {
@@ -510,6 +519,44 @@ message GetDocumentRequest {
   repeated string fields = 3;
   bool include_metadata = 4;
   DocumentResponseFormat response_format = 5;
+}
+
+// Allocation-minimized point read for an INT64 primary key and one stable schema field ID.
+message GetInt64FieldRequest {
+  string collection = 1;
+  int64 key = 2;
+  uint32 field_id = 3;
+}
+
+message GetInt64FieldResponse {
+  int64 key = 1;
+  FieldValue value = 2;
+}
+
+// Long-lived point-read stream. The first message binds one collection and field; subsequent
+// messages carry only correlation sequence and key. Responses preserve request order in V1.
+message GetInt64FieldsRequest {
+  oneof item {
+    GetInt64FieldsOpen open = 1;
+    GetInt64FieldsLookup lookup = 2;
+  }
+}
+
+message GetInt64FieldsOpen {
+  string collection = 1;
+  uint32 field_id = 2;
+}
+
+message GetInt64FieldsLookup {
+  uint64 sequence = 1;
+  int64 key = 2;
+}
+
+message GetInt64FieldsResponse {
+  uint64 sequence = 1;
+  int64 key = 2;
+  FieldValue value = 3;
+  ErrorDetail error = 4;
 }
 
 message BatchGetDocumentItem {

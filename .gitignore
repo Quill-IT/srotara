@@ -20,3 +20,5 @@ __pycache__/
 !/benchmark-results/schema-v3.json
 !/benchmark-results/scm-native-schema-v1.json
 !/benchmark-results/phase-*.json
+.codex/
+deliverables/

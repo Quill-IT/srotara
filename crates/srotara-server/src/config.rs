@@ -35,6 +35,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// gRPC transport configuration.
     pub grpc: GrpcConfig,
+    /// Optional bounded RESP3 point-read adapter (development/loopback only).
+    #[serde(default)]
+    pub resp: Option<RespConfig>,
     /// Physically separate administration listener. Required in production.
     #[serde(default)]
     pub admin_grpc: Option<GrpcConfig>,
@@ -91,12 +94,45 @@ pub struct PerformanceConfig {
     /// Attribute one out of every N engine/dispatch operations; zero disables sampling.
     #[serde(default = "default_performance_sample_rate")]
     pub sample_rate: u64,
+    /// Fixed blocking workers reserved for mmap point reads.
+    #[serde(default = "default_point_read_workers")]
+    pub point_read_workers: usize,
+    /// Process-wide bounded point-read admission queue.
+    #[serde(default = "default_point_read_queue_capacity")]
+    pub point_read_queue_capacity: usize,
+    /// Maximum ready requests drained by one worker turn.
+    #[serde(default = "default_point_read_batch_size")]
+    pub point_read_batch_size: usize,
+    /// Maximum outstanding requests and buffered responses per stream.
+    #[serde(default = "default_point_read_stream_capacity")]
+    pub point_read_stream_capacity: usize,
+}
+
+/// Optional Redis-compatible RESP3 point-read listener.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RespConfig {
+    /// Socket address. Plaintext is restricted to loopback.
+    pub listen: String,
+    /// Maximum simultaneously accepted client connections.
+    #[serde(default = "default_resp_max_connections")]
+    pub max_connections: usize,
+    /// Maximum bytes in one command, including framing.
+    #[serde(default = "default_resp_max_command_bytes")]
+    pub max_command_bytes: usize,
+    /// Maximum commands admitted concurrently per connection.
+    #[serde(default = "default_resp_max_pipeline_depth")]
+    pub max_pipeline_depth: usize,
 }
 
 impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             sample_rate: default_performance_sample_rate(),
+            point_read_workers: default_point_read_workers(),
+            point_read_queue_capacity: default_point_read_queue_capacity(),
+            point_read_batch_size: default_point_read_batch_size(),
+            point_read_stream_capacity: default_point_read_stream_capacity(),
         }
     }
 }
@@ -311,6 +347,8 @@ pub struct ValidatedConfig {
     pub listen: SocketAddr,
     /// Parsed administration listen address.
     pub admin_listen: Option<SocketAddr>,
+    /// Parsed optional RESP3 listen address.
+    pub resp_listen: Option<SocketAddr>,
 }
 
 /// Configuration loading or validation failure.
@@ -333,6 +371,9 @@ pub enum ConfigError {
     /// The configured socket address is invalid.
     #[error("invalid gRPC listen address: {0}")]
     InvalidListen(String),
+    /// The configured RESP3 address is invalid.
+    #[error("invalid RESP3 listen address: {0}")]
+    InvalidRespListen(String),
     /// Plaintext was requested outside loopback.
     #[error("plaintext gRPC is permitted only on loopback addresses")]
     RemotePlaintext,
@@ -390,6 +431,9 @@ pub enum ConfigError {
     /// Production node-to-node endpoints must use TLS.
     #[error("production cluster internode endpoints require https")]
     ProductionClusterRequiresTls,
+    /// The initial RESP3 adapter is deliberately restricted to development.
+    #[error("RESP3 listener is currently restricted to development mode")]
+    ProductionRespUnsupported,
 }
 
 impl ServerConfig {
@@ -423,6 +467,15 @@ impl ServerConfig {
                     .map_err(|error| ConfigError::InvalidListen(error.to_string()))
             })
             .transpose()?;
+        let resp_listen = self
+            .resp
+            .as_ref()
+            .map(|resp| {
+                resp.listen
+                    .parse::<SocketAddr>()
+                    .map_err(|error| ConfigError::InvalidRespListen(error.to_string()))
+            })
+            .transpose()?;
 
         if !self.grpc.tls.enabled && !listen.ip().is_loopback() {
             return Err(ConfigError::RemotePlaintext);
@@ -432,6 +485,12 @@ impl ServerConfig {
             && !admin_listen.ip().is_loopback()
         {
             return Err(ConfigError::RemotePlaintext);
+        }
+        if resp_listen.is_some_and(|address| !address.ip().is_loopback()) {
+            return Err(ConfigError::RemotePlaintext);
+        }
+        if self.mode == Mode::Production && self.resp.is_some() {
+            return Err(ConfigError::ProductionRespUnsupported);
         }
         if self.mode == Mode::Production && !self.grpc.tls.enabled {
             return Err(ConfigError::ProductionRequiresTls);
@@ -469,6 +528,26 @@ impl ServerConfig {
             validate_grpc("admin_grpc", admin)?;
         }
         validate_security(&self.security)?;
+        if let Some(resp) = &self.resp {
+            validate_range(
+                "resp.max_connections",
+                resp.max_connections as u64,
+                1,
+                65_536,
+            )?;
+            validate_range(
+                "resp.max_command_bytes",
+                resp.max_command_bytes as u64,
+                64,
+                1024 * 1024,
+            )?;
+            validate_range(
+                "resp.max_pipeline_depth",
+                resp.max_pipeline_depth as u64,
+                1,
+                4_096,
+            )?;
+        }
         validate_range(
             "storage.recovery_log_bytes",
             self.storage.recovery_log_bytes as u64,
@@ -579,6 +658,30 @@ impl ServerConfig {
             0,
             1_000_000,
         )?;
+        validate_range(
+            "performance.point_read_workers",
+            self.performance.point_read_workers as u64,
+            1,
+            256,
+        )?;
+        validate_range(
+            "performance.point_read_queue_capacity",
+            self.performance.point_read_queue_capacity as u64,
+            1,
+            65_536,
+        )?;
+        validate_range(
+            "performance.point_read_batch_size",
+            self.performance.point_read_batch_size as u64,
+            1,
+            1_024,
+        )?;
+        validate_range(
+            "performance.point_read_stream_capacity",
+            self.performance.point_read_stream_capacity as u64,
+            1,
+            4_096,
+        )?;
         if self.query.max_batch_parallelism > self.query.global_batch_parallelism {
             return Err(ConfigError::OutOfRange {
                 field: "query.max_batch_parallelism",
@@ -666,6 +769,7 @@ impl ServerConfig {
             source: self,
             listen,
             admin_listen,
+            resp_listen,
         })
     }
 }
@@ -810,6 +914,34 @@ const fn default_performance_sample_rate() -> u64 {
     1_024
 }
 
+const fn default_point_read_workers() -> usize {
+    4
+}
+
+const fn default_point_read_queue_capacity() -> usize {
+    4_096
+}
+
+const fn default_point_read_batch_size() -> usize {
+    32
+}
+
+const fn default_point_read_stream_capacity() -> usize {
+    128
+}
+
+const fn default_resp_max_connections() -> usize {
+    1_024
+}
+
+const fn default_resp_max_command_bytes() -> usize {
+    4_096
+}
+
+const fn default_resp_max_pipeline_depth() -> usize {
+    128
+}
+
 const fn default_minimum_free_disk_bytes() -> u64 {
     1024 * 1024 * 1024
 }
@@ -889,6 +1021,7 @@ mod tests {
                     client_ca_path: None,
                 },
             },
+            resp: None,
             admin_grpc: None,
             security: SecurityConfig::default(),
             storage: StorageConfig::default(),
@@ -909,6 +1042,30 @@ mod tests {
     fn accepts_loopback_development_plaintext() {
         let config = valid().validate().expect("valid development configuration");
         assert!(config.listen.ip().is_loopback());
+    }
+
+    #[test]
+    fn accepts_bounded_loopback_resp_and_rejects_remote_resp() {
+        let mut local = valid();
+        local.resp = Some(RespConfig {
+            listen: "127.0.0.1:0".to_owned(),
+            max_connections: 16,
+            max_command_bytes: 1_024,
+            max_pipeline_depth: 8,
+        });
+        assert!(local.validate().expect("local RESP3").resp_listen.is_some());
+
+        let mut remote = valid();
+        remote.resp = Some(RespConfig {
+            listen: "0.0.0.0:6380".to_owned(),
+            max_connections: 16,
+            max_command_bytes: 1_024,
+            max_pipeline_depth: 8,
+        });
+        assert!(matches!(
+            remote.validate(),
+            Err(ConfigError::RemotePlaintext)
+        ));
     }
 
     #[test]
@@ -945,6 +1102,22 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::ProductionRequiresTls)
+        ));
+    }
+
+    #[test]
+    fn rejects_resp_adapter_in_production() {
+        let mut config = valid();
+        config.mode = Mode::Production;
+        config.resp = Some(RespConfig {
+            listen: "127.0.0.1:6380".to_owned(),
+            max_connections: 16,
+            max_command_bytes: 1_024,
+            max_pipeline_depth: 8,
+        });
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ProductionRespUnsupported)
         ));
     }
 

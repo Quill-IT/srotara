@@ -10,6 +10,13 @@ grpc:
   request_timeout_ms: 30000
   tls:
     enabled: false
+# Optional development-only RESP3 point-read listener. Production rejects this adapter until
+# RESP authentication and TLS semantics are specified.
+# resp:
+#   listen: 127.0.0.1:6380
+#   max_connections: 1024
+#   max_command_bytes: 4096
+#   max_pipeline_depth: 128
 storage:
   recovery_log_bytes: 268435456
   primary_delta_bytes: 268435456
@@ -31,6 +38,10 @@ query:
 performance:
   # Attribute one out of every N engine and worker-dispatch operations; 0 disables it.
   sample_rate: 1024
+  point_read_workers: 4
+  point_read_queue_capacity: 4096
+  point_read_batch_size: 32
+  point_read_stream_capacity: 128
 shutdown_grace_ms: 5000
 log:
   filter: info
