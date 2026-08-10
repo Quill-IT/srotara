@@ -1,24 +1,57 @@
+# Rust build and profiling output
 /target/
-/tmp/
 /fuzz/target/
-/.idea/
-/.vscode/
-*.swp
-*.tmp
-*.log
-.DS_Store
-Thumbs.db
-__pycache__/
-*.py[cod]
-.venv/
-/clients/python/generated/
-/crates/*/srotara-server.json
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Runtime, test, and packaging output
+/.codex/
 /artifacts/
+/data/
+/deliverables/
+/tmp/
+/work/
+/crates/*/srotara-server.json
+*.log
+*.pid
+*.pid.lock
+*.tmp
+
+# Generated benchmark output; retain versioned schemas and published phase reports
 /benchmark-results/*.json
 !/benchmark-results/schema.json
 !/benchmark-results/schema-v2.json
 !/benchmark-results/schema-v3.json
 !/benchmark-results/scm-native-schema-v1.json
 !/benchmark-results/phase-*.json
-.codex/
-deliverables/
+
+# Python environments, generated clients, caches, and coverage
+/clients/python/generated/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local environment files (templates remain versionable)
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+/.idea/
+/.vscode/
+/.vs/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
