@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "benchmark": "scm-native-postgresql-srotara-comparison",
+  "run_id": "1c1cf6a49da541f38293040d3f46937d",
+  "timestamp_epoch_seconds": 1787363314,
+  "status": "complete",
+  "environment": {
+    "operating_system": "windows",
+    "architecture": "x86_64",
+    "logical_cpus_visible": 16,
+    "performance_authority": "functional-only",
+    "resource_profile": "windows-local-diagnostic-sealed-maintenance-deferred"
+  },
+  "dataset": {
+    "version": "scm-reference-v4-warm-unique-string",
+    "item_records": 100000,
+    "item_collection": "SCMItemMember",
+    "postgres_relation": "srotara_scm.item_member",
+    "deterministic_seed": 20260801
+  },
+  "method": {
+    "load_model": "closed-loop-bounded-pipeline-per-worker",
+    "workers": 16,
+    "pipeline_depth": 4,
+    "srotara_channels": 16,
+    "postgres_connections": 16,
+    "duration_seconds": 3,
+    "warmup_seconds": 1,
+    "repetitions": 5,
+    "batch_size": 256,
+    "projection_fields": [
+      "item_id"
+    ],
+    "srotara_response_format": "typed Protobuf, INT64 unary, or INT64 bidirectional stream",
+    "correctness": "every timed response decoded and checked against deterministic expectations",
+    "connection_setup_timed": false,
+    "response_decoding_timed": true,
+    "srotara_server_constraints": "caller-provided; verify against the recorded resource profile",
+    "postgresql_server_constraints": "caller-provided; verify against the recorded resource profile",
+    "comparison_scope": "matched native application paths; verify both server envelopes against the recorded resource profile"
+  },
+  "endpoints": {
+    "srotara": "http://127.0.0.1:62466",
+    "resp3": null,
+    "srotara_server_commit": "control-no-cache",
+    "postgresql": null
+  },
+  "srotara_profile": {
+    "mapped_bytes_before": 696,
+    "mapped_bytes_after": 696,
+    "mapped_file_count_before": 1,
+    "mapped_file_count_after": 1,
+    "performance_delta": {
+      "sample_rate": 0,
+      "sampled_key_reads": 0,
+      "sampled_queries": 0,
+      "collection_lookup_ns": 0,
+      "key_encoding_ns": 0,
+      "primary_lookup_ns": 0,
+      "primary_generation_probes": 0,
+      "record_validation_ns": 0,
+      "record_loading_ns": 0,
+      "query_planning_ns": 0,
+      "query_cursor_ns": 0,
+      "candidate_generation_ns": 0,
+      "document_resolution_ns": 0,
+      "predicate_ns": 0,
+      "serialization_ns": 0,
+      "sampled_dispatches": 0,
+      "dispatch_queue_ns": 0,
+      "dispatch_execution_ns": 0,
+      "state_lock_wait_ns": 0,
+      "state_lock_hold_ns": 0,
+      "field_decode_ns": 0,
+      "record_bytes_read": 0,
+      "bytes_checksummed": 0,
+      "fields_decoded": 0,
+      "point_read_batches": 0,
+      "point_read_items": 0,
+      "point_read_queue_ns": 0,
+      "point_read_execution_ns": 0,
+      "point_read_response_wait_ns": 0,
+      "point_read_largest_batch": 0,
+      "point_read_rejected": 0
+    }
+  },
+  "measurements": [
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetition": 1,
+      "operations": 82416,
+      "logical_lookups": 82416,
+      "operations_per_second": 27472.0,
+      "logical_lookups_per_second": 27472.0,
+      "errors": 0,
+      "latency_microseconds": {
+        "minimum": 114,
+        "p50": 447,
+        "p95": 1210,
+        "p99": 2645,
+        "p999": 8695,
+        "maximum": 21071
+      }
+    },
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetition": 2,
+      "operations": 49900,
+      "logical_lookups": 49900,
+      "operations_per_second": 16633.333333333332,
+      "logical_lookups_per_second": 16633.333333333332,
+      "errors": 0,
+      "latency_microseconds": {
+        "minimum": 207,
+        "p50": 783,
+        "p95": 1691,
+        "p99": 5511,
+        "p999": 11583,
+        "maximum": 21567
+      }
+    },
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetition": 3,
+      "operations": 48097,
+      "logical_lookups": 48097,
+      "operations_per_second": 16032.333333333334,
+      "logical_lookups_per_second": 16032.333333333334,
+      "errors": 0,
+      "latency_microseconds": {
+        "minimum": 215,
+        "p50": 803,
+        "p95": 1787,
+        "p99": 5819,
+        "p999": 13007,
+        "maximum": 24719
+      }
+    },
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetition": 4,
+      "operations": 50284,
+      "logical_lookups": 50284,
+      "operations_per_second": 16761.333333333332,
+      "logical_lookups_per_second": 16761.333333333332,
+      "errors": 0,
+      "latency_microseconds": {
+        "minimum": 215,
+        "p50": 785,
+        "p95": 1660,
+        "p99": 5315,
+        "p999": 11863,
+        "maximum": 18175
+      }
+    },
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetition": 5,
+      "operations": 50077,
+      "logical_lookups": 50077,
+      "operations_per_second": 16692.333333333332,
+      "logical_lookups_per_second": 16692.333333333332,
+      "errors": 0,
+      "latency_microseconds": {
+        "minimum": 214,
+        "p50": 792,
+        "p95": 1639,
+        "p99": 5355,
+        "p999": 10279,
+        "maximum": 16495
+      }
+    }
+  ],
+  "summaries": [
+    {
+      "workload": "item-string",
+      "path": "srotara",
+      "repetitions": 5,
+      "median_operations_per_second": 16692.333333333332,
+      "minimum_operations_per_second": 16032.333333333334,
+      "maximum_operations_per_second": 27472.0,
+      "median_logical_lookups_per_second": 16692.333333333332,
+      "median_latency_microseconds": {
+        "minimum": 214,
+        "p50": 785,
+        "p95": 1660,
+        "p99": 5355,
+        "p999": 11583,
+        "maximum": 21071
+      },
+      "total_errors": 0
+    }
+  ]
+}

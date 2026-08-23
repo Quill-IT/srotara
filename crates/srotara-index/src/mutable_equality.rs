@@ -134,10 +134,19 @@ impl MutableEqualityDelta {
         let slot = self.slot(index)?;
         validate_slot(slot)?;
         let mut offset = usize_from_u64(read_u64(slot, 24)?)?;
+        let posting_count = read_u64(slot, 32)?;
+        if posting_count == 0 || posting_count > self.node_count {
+            return Err(EqualityError::Corrupt("mutable posting count"));
+        }
         let mut visited = 0_u64;
-        let mut documents = BTreeSet::new();
+        let mut documents = Vec::new();
+        documents
+            .try_reserve_exact(usize_from_u64(posting_count)?)
+            .map_err(|_| EqualityError::Budget)?;
+        let mut descending = true;
+        let mut previous_document_id = u64::MAX;
         while offset != 0 {
-            if visited >= self.node_count {
+            if visited >= posting_count {
                 return Err(EqualityError::Corrupt("mutable posting cycle"));
             }
             let node = self.mapping.read(offset, NODE_LEN)?;
@@ -150,11 +159,36 @@ impl MutableEqualityDelta {
             if document_id == 0 {
                 return Err(EqualityError::Corrupt("mutable posting identity"));
             }
-            documents.insert(document_id);
+            descending &= previous_document_id >= document_id;
+            previous_document_id = document_id;
+            documents.push(document_id);
             offset = usize_from_u64(read_u64(node, 8)?)?;
             visited = visited.saturating_add(1);
         }
-        Ok(documents.into_iter().collect())
+        if visited != posting_count {
+            return Err(EqualityError::Corrupt("mutable posting count"));
+        }
+        if descending {
+            documents.reverse();
+        } else {
+            documents.sort_unstable();
+        }
+        documents.dedup();
+        Ok(documents)
+    }
+
+    /// Upper-bound posting cardinality without traversing mapped nodes.
+    pub fn cardinality(&self, term: &EqualityTerm) -> Result<u64, EqualityError> {
+        let SlotSearch::Found(index) = self.find_slot(term)? else {
+            return Ok(0);
+        };
+        let slot = self.slot(index)?;
+        validate_slot(slot)?;
+        let posting_count = read_u64(slot, 32)?;
+        if posting_count == 0 || posting_count > self.node_count {
+            return Err(EqualityError::Corrupt("mutable posting count"));
+        }
+        Ok(posting_count)
     }
 
     /// Mapped capacity.
@@ -402,5 +436,30 @@ mod tests {
             .expect("second");
         assert_eq!(delta.lookup(&term).expect("lookup"), vec![10, 11]);
         delta.flush().expect("flush");
+    }
+
+    #[test]
+    fn mutable_dictionary_sorts_non_monotonic_posting_history() {
+        let root = tempdir().expect("root");
+        let mut delta = MutableEqualityDelta::create(
+            &root.path().join("equality-non-monotonic.srt"),
+            [8; 16],
+            1,
+            1,
+            64 * 1024,
+        )
+        .expect("create");
+        let term = EqualityTerm {
+            field_id: 3,
+            value_type: 1,
+            is_null: false,
+            value: b"dense".to_vec(),
+        };
+        for document_id in [100, 10, 50, 10] {
+            delta
+                .add_document(std::slice::from_ref(&term), document_id)
+                .expect("add");
+        }
+        assert_eq!(delta.lookup(&term).expect("lookup"), vec![10, 50, 100]);
     }
 }

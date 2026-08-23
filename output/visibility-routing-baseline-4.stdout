@@ -1,0 +1,333 @@
+{
+  "schema_version": 1,
+  "benchmark": "phase0-engine-hot-path",
+  "timestamp_epoch_seconds": 1787491500,
+  "records": 50000,
+  "iterations": 1000,
+  "mutable_sealed_generations": 26,
+  "mutable_mapped_bytes": 48258336,
+  "sealed_generations": 26,
+  "mapped_bytes": 48258336,
+  "workloads": [
+    {
+      "name": "mutable-string-equality-50-candidates",
+      "operations": 1000,
+      "operations_per_second": 115759.49806681639,
+      "latency_nanoseconds": {
+        "minimum": 7700,
+        "p50": 8103,
+        "p95": 11607,
+        "p99": 15303,
+        "p999": 18911,
+        "maximum": 52319
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-string-equality-50000-candidates",
+      "operations": 1000,
+      "operations_per_second": 918.599837058761,
+      "latency_nanoseconds": {
+        "minimum": 920576,
+        "p50": 1090559,
+        "p95": 1172479,
+        "p99": 1314815,
+        "p999": 1605631,
+        "maximum": 1639423
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-boolean-dense-and-selective-limit-1",
+      "operations": 1000,
+      "operations_per_second": 1827.6781012910171,
+      "latency_nanoseconds": {
+        "minimum": 488192,
+        "p50": 545791,
+        "p95": 605183,
+        "p99": 674303,
+        "p999": 1007103,
+        "maximum": 1181695
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-boolean-dense-and-selective-all",
+      "operations": 1000,
+      "operations_per_second": 1634.2870814835928,
+      "latency_nanoseconds": {
+        "minimum": 524032,
+        "p50": 609279,
+        "p95": 657407,
+        "p99": 811007,
+        "p999": 929791,
+        "maximum": 961023
+      },
+      "checksum": 54975581388705,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-numeric-range-1-candidate",
+      "operations": 1000,
+      "operations_per_second": 270723.9157507174,
+      "latency_nanoseconds": {
+        "minimum": 3500,
+        "p50": 3601,
+        "p95": 3701,
+        "p99": 3901,
+        "p999": 9607,
+        "maximum": 13503
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-numeric-range-100-candidates",
+      "operations": 1000,
+      "operations_per_second": 152473.88884653503,
+      "latency_nanoseconds": {
+        "minimum": 6200,
+        "p50": 6403,
+        "p95": 6603,
+        "p99": 6903,
+        "p999": 13007,
+        "maximum": 53119
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "mutable-numeric-range-10000-candidates",
+      "operations": 1000,
+      "operations_per_second": 2160.7339754026366,
+      "latency_nanoseconds": {
+        "minimum": 392704,
+        "p50": 452095,
+        "p95": 527359,
+        "p99": 600063,
+        "p999": 760319,
+        "maximum": 780287
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "canonical-string-key-encode",
+      "operations": 1000,
+      "operations_per_second": 10330578.512396695,
+      "latency_nanoseconds": {
+        "minimum": 1,
+        "p50": 100,
+        "p95": 100,
+        "p99": 100,
+        "p999": 200,
+        "maximum": 400
+      },
+      "checksum": 16492674416565,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "record-parse-checksum-validate",
+      "operations": 1000,
+      "operations_per_second": 4154549.231408392,
+      "latency_nanoseconds": {
+        "minimum": 200,
+        "p50": 200,
+        "p95": 300,
+        "p99": 300,
+        "p999": 300,
+        "maximum": 400
+      },
+      "checksum": 3298534883295,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "active-primary-hit",
+      "operations": 1000,
+      "operations_per_second": 522056.90420255804,
+      "latency_nanoseconds": {
+        "minimum": 1800,
+        "p50": 1900,
+        "p95": 1900,
+        "p99": 2000,
+        "p999": 8903,
+        "maximum": 10207
+      },
+      "checksum": 239693534854875,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "sealed-primary-hit",
+      "operations": 1000,
+      "operations_per_second": 528010.9826284386,
+      "latency_nanoseconds": {
+        "minimum": 1600,
+        "p50": 1800,
+        "p95": 2000,
+        "p99": 2201,
+        "p999": 7403,
+        "maximum": 62111
+      },
+      "checksum": 235295488343775,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "primary-key-miss",
+      "operations": 1000,
+      "operations_per_second": 897504.9362771495,
+      "latency_nanoseconds": {
+        "minimum": 500,
+        "p50": 900,
+        "p95": 2101,
+        "p99": 2401,
+        "p999": 2801,
+        "maximum": 3401
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "primary-key-only-projection",
+      "operations": 1000,
+      "operations_per_second": 553127.9384921732,
+      "latency_nanoseconds": {
+        "minimum": 1300,
+        "p50": 1600,
+        "p95": 2000,
+        "p99": 2701,
+        "p999": 8503,
+        "maximum": 107263
+      },
+      "checksum": 26388279066570,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "two-field-projection",
+      "operations": 1000,
+      "operations_per_second": 483886.57698635437,
+      "latency_nanoseconds": {
+        "minimum": 1800,
+        "p50": 2000,
+        "p95": 2201,
+        "p99": 2401,
+        "p999": 4303,
+        "maximum": 16207
+      },
+      "checksum": 207807697649385,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "full-projection",
+      "operations": 1000,
+      "operations_per_second": 359815.7743235464,
+      "latency_nanoseconds": {
+        "minimum": 1900,
+        "p50": 2201,
+        "p95": 5803,
+        "p99": 6403,
+        "p999": 13703,
+        "maximum": 33503
+      },
+      "checksum": 237425792121580,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "string-equality-index",
+      "operations": 1000,
+      "operations_per_second": 20660.55940530646,
+      "latency_nanoseconds": {
+        "minimum": 43872,
+        "p50": 48607,
+        "p95": 53823,
+        "p99": 63519,
+        "p999": 97343,
+        "maximum": 141055
+      },
+      "checksum": 54975581388705,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "sealed-visibility-50-results",
+      "operations": 1000,
+      "operations_per_second": 21332.96925065812,
+      "latency_nanoseconds": {
+        "minimum": 40896,
+        "p50": 41631,
+        "p95": 49727,
+        "p99": 57215,
+        "p999": 218623,
+        "maximum": 260735
+      },
+      "checksum": 54975581388705,
+      "primary_generation_probes": 665000,
+      "validated_documents": 50000
+    },
+    {
+      "name": "numeric-range-1-candidate",
+      "operations": 1000,
+      "operations_per_second": 294256.120527307,
+      "latency_nanoseconds": {
+        "minimum": 3200,
+        "p50": 3301,
+        "p95": 3601,
+        "p99": 3701,
+        "p999": 7203,
+        "maximum": 20207
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "numeric-range-100-candidates",
+      "operations": 1000,
+      "operations_per_second": 164646.99683877765,
+      "latency_nanoseconds": {
+        "minimum": 5600,
+        "p50": 5803,
+        "p95": 6603,
+        "p99": 9503,
+        "p999": 11007,
+        "maximum": 11207
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    },
+    {
+      "name": "numeric-range-10000-candidates",
+      "operations": 1000,
+      "operations_per_second": 2294.198362355325,
+      "latency_nanoseconds": {
+        "minimum": 386816,
+        "p50": 414207,
+        "p95": 542207,
+        "p99": 726015,
+        "p999": 753151,
+        "maximum": 1176575
+      },
+      "checksum": 1099511627760,
+      "primary_generation_probes": 0,
+      "validated_documents": 0
+    }
+  ]
+}

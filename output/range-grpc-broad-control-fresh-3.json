@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "benchmark": "phase0-load-single-node",
+  "timestamp_epoch_seconds": 1787369300,
+  "run_id": "fa2c4304c89d4d62922717716bd709b7",
+  "server": {
+    "product": "srotara",
+    "commit": "range-control",
+    "endpoint": "http://127.0.0.1:59731"
+  },
+  "environment": {
+    "operating_system": "windows",
+    "architecture": "x86_64",
+    "logical_cpus_visible": 16,
+    "performance_authority": "functional-only"
+  },
+  "resource_profile": "windows-local-diagnostic",
+  "workload": {
+    "operation": "numeric-range",
+    "load_model": "closed-loop",
+    "collection": "SCMItemMember",
+    "records": 100000,
+    "target_rps": null,
+    "duration_seconds": 3,
+    "warmup_seconds": 1,
+    "workers": 16,
+    "channels": 16,
+    "queue_per_worker": 8,
+    "key_type": "string",
+    "int64_key_start": 0,
+    "projection_fields": [],
+    "request_correlation": "x-request-id: phase0-{run_id}-{sequence}"
+  },
+  "host_metrics": {
+    "capture": "not-captured",
+    "server_process_id": null,
+    "rss_bytes_before": null,
+    "rss_bytes_after": null,
+    "mapped_virtual_bytes_before": null,
+    "mapped_virtual_bytes_after": null,
+    "minor_page_faults_delta": null,
+    "major_page_faults_delta": null,
+    "cpu_ticks_delta": null,
+    "user_cpu_ticks_delta": null,
+    "system_cpu_ticks_delta": null,
+    "disk_read_bytes_delta": null,
+    "disk_write_bytes_delta": null,
+    "network_receive_bytes_delta": null,
+    "network_transmit_bytes_delta": null,
+    "allocation_bytes_per_second": null
+  },
+  "result": {
+    "offered": 18675,
+    "admitted": 18675,
+    "completed": 18675,
+    "errors": 0,
+    "rejected_arrivals": 0,
+    "achieved_completions_per_second": 6217.791300026459,
+    "end_to_end_latency_microseconds": {
+      "minimum": 1907,
+      "p50": 2447,
+      "p95": 3411,
+      "p99": 4647,
+      "p999": 6499,
+      "maximum": 9831
+    },
+    "service_latency_microseconds": {
+      "minimum": 1907,
+      "p50": 2447,
+      "p95": 3411,
+      "p99": 4647,
+      "p999": 6499,
+      "maximum": 9831
+    },
+    "scheduler_and_queue_delay_microseconds": {
+      "minimum": 0,
+      "p50": 0,
+      "p95": 0,
+      "p99": 0,
+      "p999": 0,
+      "maximum": 0
+    }
+  }
+}

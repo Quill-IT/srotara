@@ -12,9 +12,9 @@ use srotara_catalog::{
     IndexType, ValueType,
 };
 use srotara_engine::{
-    DocumentEngine, EngineConfig, ExpirationInput, PrimaryKey, encode_primary_key,
+    DocumentEngine, EngineConfig, ExpirationInput, PrimaryKey, QueryResult, encode_primary_key,
 };
-use srotara_query::{Expression, QueryValue};
+use srotara_query::{Expression, QueryBound, QueryValue};
 use srotara_storage::{
     RecordCardinality, RecordField, RecordMetadata, RecordValue, RecordValueType, encode_record,
     parse_record,
@@ -44,17 +44,22 @@ struct Report {
     timestamp_epoch_seconds: u64,
     records: usize,
     iterations: usize,
+    mutable_sealed_generations: u64,
+    mutable_mapped_bytes: u64,
     sealed_generations: u64,
+    mapped_bytes: u64,
     workloads: Vec<WorkloadResult>,
 }
 
 #[derive(Debug, Serialize)]
 struct WorkloadResult {
-    name: &'static str,
+    name: String,
     operations: usize,
     operations_per_second: f64,
     latency_nanoseconds: Latency,
     checksum: u64,
+    primary_generation_probes: u64,
+    validated_documents: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,18 +93,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     load(&engine, arguments.records)?;
-    engine.flush_all()?;
-    put_record(&engine, arguments.records - 1)?;
 
-    let descriptor = catalog.get("Phase0HotPath")?;
-    let canonical_key_input = PrimaryKey::String("record-00000000".to_owned());
     let primary_projection = vec!["id".to_owned()];
-    let two_field_projection = vec!["category".to_owned(), "payload".to_owned()];
     let query_projection = vec!["category".to_owned()];
     let equality = Expression::Equals {
         field: "category".to_owned(),
         value: QueryValue::String("group-0001".to_owned()),
     };
+    let dense_equality = Expression::Equals {
+        field: "cohort".to_owned(),
+        value: QueryValue::String("all".to_owned()),
+    };
+    let parity_even = Expression::Equals {
+        field: "parity".to_owned(),
+        value: QueryValue::String("even".to_owned()),
+    };
+    let parity_odd = Expression::Equals {
+        field: "parity".to_owned(),
+        value: QueryValue::String("odd".to_owned()),
+    };
+    let selective_boolean = Expression::And(vec![equality.clone(), dense_equality.clone()]);
+    let dense_union = Expression::Or(vec![parity_even, parity_odd]);
+    let anchored_not = Expression::And(vec![
+        equality.clone(),
+        Expression::Not(Box::new(Expression::Equals {
+            field: "category".to_owned(),
+            value: QueryValue::String("group-0002".to_owned()),
+        })),
+    ]);
+    let range_one = numeric_range(10_000, 10_000);
+    let range_hundred = numeric_range(10_000, 10_099);
+    let range_ten_thousand = numeric_range(10_000, 19_999);
+    let mutable_storage = engine.status("Phase0HotPath")?;
+    let mut workloads = Vec::with_capacity(64);
+    let full_result_iterations = arguments.iterations.div_ceil(100).clamp(5, 50);
+    let candidate_matrix = [
+        ("dense-equality", &dense_equality, arguments.records),
+        (
+            "sparse-equality",
+            &equality,
+            arguments.records.div_ceil(1_000),
+        ),
+        (
+            "dense-and-selective",
+            &selective_boolean,
+            arguments.records.div_ceil(1_000),
+        ),
+        ("dense-or", &dense_union, arguments.records),
+        (
+            "selective-and-not",
+            &anchored_not,
+            arguments.records.div_ceil(1_000),
+        ),
+    ];
+    measure_candidate_matrix(
+        &engine,
+        "mutable",
+        &candidate_matrix,
+        &primary_projection,
+        arguments.iterations,
+        full_result_iterations,
+        &mut workloads,
+    )?;
+    for (name, expression) in [
+        ("mutable-string-equality-50-candidates", &equality),
+        ("mutable-string-equality-50000-candidates", &dense_equality),
+    ] {
+        workloads.push(measure(name, arguments.iterations, |_| {
+            let result = engine.query("Phase0HotPath", expression, &primary_projection, 1)?;
+            Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
+        })?);
+    }
+    workloads.push(measure(
+        "mutable-boolean-dense-and-selective-limit-1",
+        arguments.iterations,
+        |_| {
+            let result =
+                engine.query("Phase0HotPath", &selective_boolean, &primary_projection, 1)?;
+            Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
+        },
+    )?);
+    workloads.push(measure(
+        "mutable-boolean-dense-and-selective-all",
+        arguments.iterations,
+        |_| {
+            let result = engine.query(
+                "Phase0HotPath",
+                &selective_boolean,
+                &primary_projection,
+                100,
+            )?;
+            Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
+        },
+    )?);
+    for (name, expression) in [
+        ("mutable-numeric-range-1-candidate", &range_one),
+        ("mutable-numeric-range-100-candidates", &range_hundred),
+        (
+            "mutable-numeric-range-10000-candidates",
+            &range_ten_thousand,
+        ),
+    ] {
+        workloads.push(measure(name, arguments.iterations, |_| {
+            let result = engine.query("Phase0HotPath", expression, &primary_projection, 1)?;
+            Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
+        })?);
+    }
+
+    engine.flush_all()?;
+    measure_candidate_matrix(
+        &engine,
+        "sealed",
+        &candidate_matrix,
+        &primary_projection,
+        arguments.iterations,
+        full_result_iterations,
+        &mut workloads,
+    )?;
+    put_record(&engine, arguments.records - 1)?;
+
+    let descriptor = catalog.get("Phase0HotPath")?;
+    let canonical_key_input = PrimaryKey::String("record-00000000".to_owned());
+    let two_field_projection = vec!["category".to_owned(), "payload".to_owned()];
     let storage = engine.status("Phase0HotPath")?;
     let codec_record = encode_record(
         RecordMetadata {
@@ -131,7 +246,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         ],
     )?;
-    let mut workloads = Vec::with_capacity(9);
     workloads.push(measure(
         "canonical-string-key-encode",
         arguments.iterations,
@@ -216,6 +330,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
         },
     )?);
+    workloads.push(measure_query(
+        "sealed-visibility-50-results",
+        arguments.iterations,
+        |_| engine.query("Phase0HotPath", &equality, &query_projection, 100),
+    )?);
+    for (name, expression) in [
+        ("numeric-range-1-candidate", &range_one),
+        ("numeric-range-100-candidates", &range_hundred),
+        ("numeric-range-10000-candidates", &range_ten_thousand),
+    ] {
+        workloads.push(measure(name, arguments.iterations, |_| {
+            let result = engine.query("Phase0HotPath", expression, &primary_projection, 1)?;
+            Ok(u64::try_from(result.documents.len()).unwrap_or(u64::MAX))
+        })?);
+    }
 
     let report = Report {
         schema_version: 1,
@@ -226,7 +355,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_secs(),
         records: arguments.records,
         iterations: arguments.iterations,
+        mutable_sealed_generations: mutable_storage.sealed_generations,
+        mutable_mapped_bytes: mutable_storage.mapped_bytes,
         sealed_generations: storage.sealed_generations,
+        mapped_bytes: storage.mapped_bytes,
         workloads,
     };
     let json = serde_json::to_string_pretty(&report)?;
@@ -269,11 +401,47 @@ fn definition() -> CollectionDefinition {
                 scale: None,
             },
             FieldDefinition {
+                name: "cohort".to_owned(),
+                value_type: ValueType::String,
+                cardinality: Cardinality::Scalar,
+                key: false,
+                index: Some(IndexDefinition {
+                    index_type: IndexType::String,
+                }),
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+            FieldDefinition {
+                name: "parity".to_owned(),
+                value_type: ValueType::String,
+                cardinality: Cardinality::Scalar,
+                key: false,
+                index: Some(IndexDefinition {
+                    index_type: IndexType::String,
+                }),
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+            FieldDefinition {
                 name: "payload".to_owned(),
                 value_type: ValueType::String,
                 cardinality: Cardinality::Scalar,
                 key: false,
                 index: None,
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+            FieldDefinition {
+                name: "score".to_owned(),
+                value_type: ValueType::Int64,
+                cardinality: Cardinality::Scalar,
+                key: false,
+                index: Some(IndexDefinition {
+                    index_type: IndexType::Numeric,
+                }),
                 nullable: Some(false),
                 precision: None,
                 scale: None,
@@ -293,14 +461,31 @@ fn put_record(engine: &DocumentEngine, index: usize) -> Result<(), Box<dyn std::
     let json = serde_json::to_vec(&serde_json::json!({
         "id": format!("record-{index:08}"),
         "category": format!("group-{:04}", index % 1_000),
+        "cohort": "all",
+        "parity": if index % 2 == 0 { "even" } else { "odd" },
         "payload": "x".repeat(128),
+        "score": i64::try_from(index)?,
     }))?;
     engine.put_json("Phase0HotPath", &json, ExpirationInput::Default)?;
     Ok(())
 }
 
+fn numeric_range(lower: i64, upper: i64) -> Expression {
+    Expression::Range {
+        field: "score".to_owned(),
+        lower: Some(QueryBound {
+            value: QueryValue::Int64(lower),
+            inclusive: true,
+        }),
+        upper: Some(QueryBound {
+            value: QueryValue::Int64(upper),
+            inclusive: true,
+        }),
+    }
+}
+
 fn measure<F>(
-    name: &'static str,
+    name: &str,
     iterations: usize,
     mut operation: F,
 ) -> Result<WorkloadResult, Box<dyn std::error::Error>>
@@ -320,7 +505,7 @@ where
     }
     let duration = started.elapsed().as_secs_f64().max(f64::EPSILON);
     Ok(WorkloadResult {
-        name,
+        name: name.to_owned(),
         operations: iterations,
         operations_per_second: iterations as f64 / duration,
         latency_nanoseconds: Latency {
@@ -332,5 +517,80 @@ where
             maximum: histogram.max(),
         },
         checksum,
+        primary_generation_probes: 0,
+        validated_documents: 0,
     })
+}
+
+fn measure_query<F>(
+    name: &str,
+    iterations: usize,
+    mut operation: F,
+) -> Result<WorkloadResult, Box<dyn std::error::Error>>
+where
+    F: FnMut(usize) -> Result<QueryResult, srotara_engine::EngineError>,
+{
+    let mut histogram = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)?;
+    let started = Instant::now();
+    let mut checksum = 0_u64;
+    let mut primary_generation_probes = 0_u64;
+    let mut validated_documents = 0_u64;
+    for index in 0..iterations {
+        let operation_started = Instant::now();
+        let result = black_box(operation(index)?);
+        checksum = checksum.wrapping_add(
+            u64::try_from(result.documents.len())
+                .unwrap_or(u64::MAX)
+                .rotate_left(u32::try_from(index % 64).unwrap_or(0)),
+        );
+        primary_generation_probes =
+            primary_generation_probes.saturating_add(result.explain.primary_generation_probes);
+        validated_documents =
+            validated_documents.saturating_add(result.explain.validated_documents);
+        let elapsed = u64::try_from(operation_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        histogram.record(elapsed.max(1))?;
+    }
+    let duration = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    Ok(WorkloadResult {
+        name: name.to_owned(),
+        operations: iterations,
+        operations_per_second: iterations as f64 / duration,
+        latency_nanoseconds: Latency {
+            minimum: histogram.min(),
+            p50: histogram.value_at_quantile(0.50),
+            p95: histogram.value_at_quantile(0.95),
+            p99: histogram.value_at_quantile(0.99),
+            p999: histogram.value_at_quantile(0.999),
+            maximum: histogram.max(),
+        },
+        checksum,
+        primary_generation_probes,
+        validated_documents,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_candidate_matrix(
+    engine: &DocumentEngine,
+    storage: &str,
+    expressions: &[(&str, &Expression, usize)],
+    projection: &[String],
+    iterations: usize,
+    full_result_iterations: usize,
+    results: &mut Vec<WorkloadResult>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (expression_name, expression, full_limit) in expressions {
+        for (limit_name, limit, operations) in [
+            ("limit-1", 1, iterations),
+            ("limit-10", 10, iterations),
+            ("limit-100", 100, iterations),
+            ("all", *full_limit, full_result_iterations),
+        ] {
+            let name = format!("candidate-{storage}-{expression_name}-{limit_name}");
+            results.push(measure_query(&name, operations, |_| {
+                engine.query("Phase0HotPath", expression, projection, limit)
+            })?);
+        }
+    }
+    Ok(())
 }

@@ -367,11 +367,24 @@ impl Catalog {
 
     /// Returns a collection by its case-sensitive public name.
     pub fn get(&self, name: &str) -> Result<CollectionDescriptor, CatalogError> {
+        self.get_versioned(name).map(|(_, descriptor)| descriptor)
+    }
+
+    /// Returns the mapped catalog generation and one collection from the same pinned read view.
+    pub fn get_versioned(&self, name: &str) -> Result<(u64, CollectionDescriptor), CatalogError> {
         validate_collection_name(name)?;
-        self.read_view()?
+        let snapshot = self.read_view()?;
+        let generation = snapshot.generation();
+        let descriptor = snapshot
             .find(name)?
             .filter(|descriptor| descriptor.name == name)
-            .ok_or(CatalogError::NotFound)
+            .ok_or(CatalogError::NotFound)?;
+        Ok((generation, descriptor))
+    }
+
+    /// Checks a cached descriptor generation against the current mapped catalog view.
+    pub fn generation_is_current(&self, generation: u64) -> Result<bool, CatalogError> {
+        Ok(self.read_view()?.generation() == generation)
     }
 
     /// Returns one bounded stable page.

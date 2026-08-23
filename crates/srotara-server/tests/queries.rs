@@ -301,7 +301,8 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
         "tags",
         api::field_value::Kind::StringValue("shared".to_owned()),
     );
-    let result = execute(&mut queries, and(vec![even.clone(), shared])).await;
+    let boolean = and(vec![even.clone(), shared.clone()]);
+    let result = execute(&mut queries, boolean.clone()).await;
     assert_eq!(result.documents.len(), 148);
     let explain = result.explain.expect("explain");
     assert!(explain.immutable_posting_lookups >= 2);
@@ -309,6 +310,31 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     assert!(explain.primary_generation_probes >= explain.validated_documents);
     assert!(explain.candidate_generation_ns > 0);
     assert!(explain.record_loading_ns > 0);
+
+    let limited = queries
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(boolean),
+            fields: vec!["category".to_owned()],
+            limit: 1,
+            explain: true,
+            cursor: String::new(),
+            custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
+        })
+        .await
+        .expect("limit-aware Boolean query")
+        .into_inner();
+    assert_eq!(limited.documents.len(), 1);
+    let limited_explain = limited.explain.expect("limited explain");
+    assert!(
+        limited_explain.immutable_posting_lookups < explain.immutable_posting_lookups,
+        "small limits should defer non-driving conjunct postings"
+    );
 
     let typed = queries
         .execute_query(api::ExecuteQueryRequest {

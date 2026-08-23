@@ -360,6 +360,11 @@ struct EngineProfile {
     primary_generation_probes: u64,
     record_validation_ns: u64,
     record_loading_ns: u64,
+    query_planning_ns: u64,
+    query_cursor_ns: u64,
+    candidate_generation_ns: u64,
+    document_resolution_ns: u64,
+    predicate_ns: u64,
     serialization_ns: u64,
     sampled_dispatches: u64,
     dispatch_queue_ns: u64,
@@ -403,6 +408,17 @@ impl EngineProfile {
             record_loading_ns: self
                 .record_loading_ns
                 .saturating_sub(before.record_loading_ns),
+            query_planning_ns: self
+                .query_planning_ns
+                .saturating_sub(before.query_planning_ns),
+            query_cursor_ns: self.query_cursor_ns.saturating_sub(before.query_cursor_ns),
+            candidate_generation_ns: self
+                .candidate_generation_ns
+                .saturating_sub(before.candidate_generation_ns),
+            document_resolution_ns: self
+                .document_resolution_ns
+                .saturating_sub(before.document_resolution_ns),
+            predicate_ns: self.predicate_ns.saturating_sub(before.predicate_ns),
             serialization_ns: self
                 .serialization_ns
                 .saturating_sub(before.serialization_ns),
@@ -666,6 +682,11 @@ async fn capture_srotara_profile(endpoint: &str) -> Result<SrotaraProfile, Compa
             primary_generation_probes: performance.primary_generation_probes,
             record_validation_ns: performance.record_validation_ns,
             record_loading_ns: performance.record_loading_ns,
+            query_planning_ns: performance.query_planning_ns,
+            query_cursor_ns: performance.query_cursor_ns,
+            candidate_generation_ns: performance.candidate_generation_ns,
+            document_resolution_ns: performance.document_resolution_ns,
+            predicate_ns: performance.predicate_ns,
             serialization_ns: performance.serialization_ns,
             sampled_dispatches: performance.sampled_dispatches,
             dispatch_queue_ns: performance.dispatch_queue_ns,

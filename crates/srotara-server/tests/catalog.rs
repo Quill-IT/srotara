@@ -4,6 +4,7 @@ use std::path::Path;
 use futures_util::future::try_join_all;
 use srotara_api::v1 as api;
 use srotara_api::v1::collection_service_client::CollectionServiceClient;
+use srotara_api::v1::document_service_client::DocumentServiceClient;
 use srotara_catalog as catalog;
 use srotara_testkit::{TestServer, TestServerOptions};
 use tempfile::tempdir;
@@ -281,6 +282,9 @@ async fn grpc_catalog_lifecycle_persists_across_restart() {
     .await
     .expect("server restarts");
     let mut restarted_client = collection_client(&restarted).await;
+    let mut restarted_documents = DocumentServiceClient::connect(restarted.endpoint())
+        .await
+        .expect("document client connects");
     let persisted = restarted_client
         .get_collection(api::GetCollectionRequest {
             name: "Products".to_owned(),
@@ -310,6 +314,23 @@ async fn grpc_catalog_lifecycle_persists_across_restart() {
         .expect("retry descriptor");
     assert_eq!(update_retry, persisted);
 
+    let missing_request = api::GetDocumentRequest {
+        collection: "Products".to_owned(),
+        key: Some(api::PrimaryKey {
+            value: Some(api::primary_key::Value::StringValue("missing".to_owned())),
+        }),
+        fields: Vec::new(),
+        include_metadata: false,
+        response_format: api::DocumentResponseFormat::Typed.into(),
+    };
+    let missing = restarted_documents
+        .get_document(missing_request.clone())
+        .await
+        .expect_err("missing document warms the open collection cache");
+    let missing_detail = <api::ErrorDetail as prost::Message>::decode(missing.details())
+        .expect("typed missing-document detail");
+    assert_eq!(missing_detail.code, api::ErrorCode::DocumentNotFound as i32);
+
     let operation = restarted_client
         .delete_collection(api::DeleteCollectionRequest {
             name: "Products".to_owned(),
@@ -326,6 +347,16 @@ async fn grpc_catalog_lifecycle_persists_across_restart() {
         .expect("operation status")
         .into_inner();
     assert_eq!(observed.state, api::OperationState::Completed as i32);
+    let deleted = restarted_documents
+        .get_document(missing_request)
+        .await
+        .expect_err("deleted collection invalidates the open collection cache");
+    let deleted_detail = <api::ErrorDetail as prost::Message>::decode(deleted.details())
+        .expect("typed deleted-collection detail");
+    assert_eq!(
+        deleted_detail.code,
+        api::ErrorCode::CollectionNotFound as i32
+    );
     assert_eq!(
         restarted_client
             .get_collection(api::GetCollectionRequest {

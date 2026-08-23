@@ -1,0 +1,60 @@
+{
+  "config_version": 1,
+  "mode": "development",
+  "node_id": "scm-string-profile",
+  "data_dir": "C:/Users/sidda/workspace/srotara/artifacts/scm-attribute/srotara-data",
+  "grpc": {
+    "listen": "127.0.0.1:0",
+    "max_decoding_message_bytes": 8388608,
+    "max_encoding_message_bytes": 16777216,
+    "max_concurrent_requests": 2048,
+    "request_timeout_ms": 300000,
+    "tls": { "enabled": false }
+  },
+  "storage": {
+    "recovery_log_bytes": 536870912,
+    "primary_delta_bytes": 536870912,
+    "flush_interval_ms": 60000,
+    "compaction_generation_trigger": 64,
+    "compaction_max_input_bytes": 17179869184,
+    "compaction_memory_budget_bytes": 536870912,
+    "compaction_io_bytes_per_second": 0,
+    "compaction_cpu_yield_documents": 4096,
+    "minimum_free_disk_bytes": 0,
+    "emergency_reserve_bytes": 0
+  },
+  "query": {
+    "max_batch_queries": 256,
+    "max_batch_parallelism": 4,
+    "global_batch_parallelism": 16,
+    "response_chunk_documents": 256,
+    "response_channel_capacity": 32,
+    "default_item_timeout_ms": 30000
+  },
+  "performance": { "sample_rate": 0 },
+  "shutdown_grace_ms": 30000,
+  "log": { "filter": "warn", "json": true },
+  "ready_file": "C:/Users/sidda/workspace/srotara/output/string-profile-ready.json",
+  "collections": [
+    {
+      "name": "SCMTimeMember",
+      "schema_version": 1,
+      "fields": [
+        { "name": "week_id", "value_type": "STRING", "cardinality": "SCALAR", "key": true, "nullable": false },
+        { "name": "fiscal_year_code", "value_type": "STRING", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "STRING" } },
+        { "name": "start_date", "value_type": "DATE", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "DATE" } },
+        { "name": "end_date", "value_type": "DATE", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "DATE" } }
+      ]
+    },
+    {
+      "name": "SCMItemMember",
+      "schema_version": 1,
+      "fields": [
+        { "name": "item_id", "value_type": "INT64", "cardinality": "SCALAR", "key": true, "nullable": false },
+        { "name": "item_code", "value_type": "STRING", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "STRING" } },
+        { "name": "class_code", "value_type": "STRING", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "STRING" } },
+        { "name": "assortment_rank", "value_type": "INT64", "cardinality": "SCALAR", "key": false, "nullable": false, "index": { "type": "NUMERIC" } }
+      ]
+    }
+  ]
+}

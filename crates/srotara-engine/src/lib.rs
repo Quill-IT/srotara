@@ -460,8 +460,15 @@ pub struct DocumentEngine {
     catalog: Arc<Catalog>,
     config: EngineConfig,
     collections: RwLock<HashMap<Uuid, Arc<CollectionStore>>>,
+    collection_names: RwLock<HashMap<String, CachedCollectionStore>>,
     maintenance_guard: Mutex<()>,
     performance: EnginePerformanceMetrics,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCollectionStore {
+    catalog_generation: u64,
+    store: Arc<CollectionStore>,
 }
 
 #[derive(Debug, Default)]
@@ -543,6 +550,43 @@ struct CollectionState {
     equality: Option<MutableEqualityDelta>,
     range: Option<MutableRangeDelta>,
     sealed: Vec<SealedGeneration>,
+    document_router: SealedDocumentRouter,
+}
+
+#[derive(Debug)]
+enum SealedDocumentRouter {
+    Disjoint { upper_bounds: Vec<u64> },
+    Overlapping,
+}
+
+impl SealedDocumentRouter {
+    fn new(sealed: &[SealedGeneration]) -> Self {
+        Self::from_ranges(sealed.iter().map(|generation| {
+            (
+                generation.documents.minimum_document_id(),
+                generation.documents.maximum_document_id(),
+            )
+        }))
+    }
+
+    fn from_ranges(ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let ranges = ranges.into_iter().collect::<Vec<_>>();
+        if ranges.windows(2).all(|pair| pair[0].1 < pair[1].0) {
+            Self::Disjoint {
+                upper_bounds: ranges.into_iter().map(|(_, maximum)| maximum).collect(),
+            }
+        } else {
+            Self::Overlapping
+        }
+    }
+
+    fn disjoint_candidate(&self, document_id: u64) -> Option<Option<usize>> {
+        let Self::Disjoint { upper_bounds } = self else {
+            return None;
+        };
+        let ordinal = upper_bounds.partition_point(|maximum| *maximum < document_id);
+        Some((ordinal < upper_bounds.len()).then_some(ordinal))
+    }
 }
 
 #[derive(Debug)]
@@ -610,12 +654,14 @@ impl DocumentEngine {
             catalog: Arc::clone(&catalog),
             config,
             collections: RwLock::new(HashMap::new()),
+            collection_names: RwLock::new(HashMap::new()),
             maintenance_guard: Mutex::new(()),
             performance: EnginePerformanceMetrics::default(),
         };
         let mut token = None;
         loop {
             let page = catalog.list(1_000, token.as_deref())?;
+            let catalog_generation = page.generation;
             for descriptor in page.collections {
                 let document_directory = root
                     .join("collections")
@@ -624,11 +670,23 @@ impl DocumentEngine {
                 if has_document_storage(&document_directory)? {
                     match CollectionStore::open(root, descriptor.clone(), config) {
                         Ok(store) => {
+                            let store = Arc::new(store);
                             engine
                                 .collections
                                 .write()
                                 .map_err(|_| EngineError::Poisoned)?
-                                .insert(descriptor.collection_id, Arc::new(store));
+                                .insert(descriptor.collection_id, Arc::clone(&store));
+                            engine
+                                .collection_names
+                                .write()
+                                .map_err(|_| EngineError::Poisoned)?
+                                .insert(
+                                    descriptor.name,
+                                    CachedCollectionStore {
+                                        catalog_generation,
+                                        store,
+                                    },
+                                );
                         }
                         Err(EngineError::Equality(_) | EngineError::Range(_)) => {
                             // Keep the process available while the affected collection remains
@@ -1104,33 +1162,61 @@ impl DocumentEngine {
     }
 
     fn collection(&self, name: &str) -> Result<Arc<CollectionStore>, EngineError> {
-        let descriptor = self.catalog.get(name).map_err(|error| match error {
-            CatalogError::NotFound => EngineError::CollectionNotFound,
-            other => EngineError::Catalog(other),
-        })?;
-        if let Some(store) = self
+        let cached = self
+            .collection_names
+            .read()
+            .map_err(|_| EngineError::Poisoned)?
+            .get(name)
+            .cloned();
+        if let Some(cached) = cached
+            && self
+                .catalog
+                .generation_is_current(cached.catalog_generation)?
+        {
+            return Ok(cached.store);
+        }
+        let (catalog_generation, descriptor) =
+            self.catalog
+                .get_versioned(name)
+                .map_err(|error| match error {
+                    CatalogError::NotFound => EngineError::CollectionNotFound,
+                    other => EngineError::Catalog(other),
+                })?;
+        let store = if let Some(store) = self
             .collections
             .read()
             .map_err(|_| EngineError::Poisoned)?
             .get(&descriptor.collection_id)
             .cloned()
         {
-            return Ok(store);
-        }
-        let opened = Arc::new(CollectionStore::open(
-            &self.root,
-            descriptor.clone(),
-            self.config,
-        )?);
-        let mut collections = self
-            .collections
+            store
+        } else {
+            let opened = Arc::new(CollectionStore::open(
+                &self.root,
+                descriptor.clone(),
+                self.config,
+            )?);
+            let mut collections = self
+                .collections
+                .write()
+                .map_err(|_| EngineError::Poisoned)?;
+            Arc::clone(
+                collections
+                    .entry(descriptor.collection_id)
+                    .or_insert(opened),
+            )
+        };
+        self.collection_names
             .write()
-            .map_err(|_| EngineError::Poisoned)?;
-        Ok(Arc::clone(
-            collections
-                .entry(descriptor.collection_id)
-                .or_insert(opened),
-        ))
+            .map_err(|_| EngineError::Poisoned)?
+            .insert(
+                descriptor.name,
+                CachedCollectionStore {
+                    catalog_generation,
+                    store: Arc::clone(&store),
+                },
+            );
+        Ok(store)
     }
 }
 
@@ -1591,6 +1677,7 @@ impl CollectionStore {
             .last()
             .map_or(0, |value| value.records.maximum_sequence())
             .max(summary.last_sequence);
+        let document_router = SealedDocumentRouter::new(&sealed);
         Ok(Self {
             descriptor,
             directory,
@@ -1604,6 +1691,7 @@ impl CollectionStore {
                 equality,
                 range,
                 sealed,
+                document_router,
             }),
             next_document_id: AtomicU64::new(maximum_document_id.saturating_add(1).max(1)),
             visible_sequence: AtomicU64::new(recovered_sequence),
@@ -1835,9 +1923,9 @@ impl CollectionStore {
                         .unwrap_or(u64::MAX),
                 ),
             plan: if predicate.is_some() {
-                "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation -> wasm-predicate -> projection"
+                "typed-postings/range-runs -> limit-aware-driving-index/boolean-set -> residual/current-primary-validation -> wasm-predicate -> projection"
             } else {
-                "typed-postings/range-runs -> boolean-set -> residual/current-primary-validation -> projection"
+                "typed-postings/range-runs -> limit-aware-driving-index/boolean-set -> residual/current-primary-validation -> projection"
             }
             .to_owned(),
             planning_ns,
@@ -1863,6 +1951,8 @@ impl CollectionStore {
                 sealed.range.as_ref(),
                 &universe,
                 &mut explain,
+                limit,
+                true,
             )?);
             if candidates.len() > MAX_QUERY_CANDIDATES {
                 return Err(EngineError::ResourceExhausted);
@@ -1886,6 +1976,8 @@ impl CollectionStore {
                 delta,
                 state.range.as_ref(),
                 &mutable_universe,
+                limit,
+                true,
             )?);
         }
         if candidates.len() > MAX_QUERY_CANDIDATES {
@@ -2683,6 +2775,7 @@ impl CollectionStore {
             equality,
             range,
         });
+        state.document_router = SealedDocumentRouter::new(&state.sealed);
         state.log = next_log;
         state.primary = next_delta;
         state.current_documents = next_documents;
@@ -3028,6 +3121,7 @@ impl CollectionStore {
 
         let mut state = self.state.write().map_err(|_| EngineError::Poisoned)?;
         state.sealed = compacted.into_iter().collect();
+        state.document_router = SealedDocumentRouter::new(&state.sealed);
         state.log = next_log;
         state.primary = next_primary;
         state.current_documents = next_documents;
@@ -3212,7 +3306,31 @@ impl CollectionState {
         document_id: u64,
     ) -> Result<(Option<ResolvedEntry>, u64), EngineError> {
         let mut probes = 0_u64;
+        if let Some(candidate) = self.document_router.disjoint_candidate(document_id) {
+            let Some(sealed_index) = candidate else {
+                return Ok((None, probes));
+            };
+            let sealed = &self.sealed[sealed_index];
+            if document_id < sealed.documents.minimum_document_id() {
+                return Ok((None, probes));
+            }
+            probes = probes.saturating_add(1);
+            let reference = sealed.documents.get(document_id)?;
+            return Ok((
+                reference.map(|reference| ResolvedEntry::Sealed {
+                    sealed_index,
+                    document_id,
+                    reference,
+                }),
+                probes,
+            ));
+        }
         for (sealed_index, sealed) in self.sealed.iter().enumerate().rev() {
+            if document_id < sealed.documents.minimum_document_id()
+                || document_id > sealed.documents.maximum_document_id()
+            {
+                continue;
+            }
             probes = probes.saturating_add(1);
             if let Some(reference) = sealed.documents.get(document_id)? {
                 return Ok((
@@ -4111,6 +4229,7 @@ fn expression_has_negated_residual(expression: &CompiledExpression) -> bool {
 }
 
 const ROARING_CANDIDATE_THRESHOLD: usize = 4_096;
+const LIMIT_AWARE_DRIVING_MULTIPLIER: u64 = 8;
 
 #[derive(Clone, Debug)]
 enum CandidateSet {
@@ -4303,6 +4422,8 @@ fn evaluate_immutable_expression(
     range: Option<&RangeIndex>,
     universe: &CandidateSet,
     explain: &mut QueryExplain,
+    result_limit: usize,
+    allow_driving_conjunct: bool,
 ) -> Result<CandidateSet, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => {
@@ -4327,18 +4448,38 @@ fn evaluate_immutable_expression(
                 .collect::<Result<Vec<_>, _>>()?;
             ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
             let mut ordered = ordered.into_iter();
-            let mut result = ordered
-                .next()
+            let first = ordered.next();
+            let first_estimate = first.as_ref().map_or(0, |(estimate, _)| *estimate);
+            let mut result = first
                 .map(|(_, child)| {
-                    evaluate_immutable_expression(child, index, range, universe, explain)
+                    evaluate_immutable_expression(
+                        child,
+                        index,
+                        range,
+                        universe,
+                        explain,
+                        result_limit,
+                        allow_driving_conjunct,
+                    )
                 })
                 .transpose()?
                 .unwrap_or_default();
+            if allow_driving_conjunct && should_use_driving_conjunct(first_estimate, result_limit) {
+                return Ok(result);
+            }
             for (_, child) in ordered {
                 if result.is_empty() {
                     break;
                 }
-                let set = evaluate_immutable_expression(child, index, range, universe, explain)?;
+                let set = evaluate_immutable_expression(
+                    child,
+                    index,
+                    range,
+                    universe,
+                    explain,
+                    result_limit,
+                    allow_driving_conjunct,
+                )?;
                 result.intersect_assign(&set);
             }
             result
@@ -4347,13 +4488,27 @@ fn evaluate_immutable_expression(
             let mut result = CandidateSet::new();
             for child in children {
                 result.union_assign(evaluate_immutable_expression(
-                    child, index, range, universe, explain,
+                    child,
+                    index,
+                    range,
+                    universe,
+                    explain,
+                    result_limit,
+                    allow_driving_conjunct,
                 )?);
             }
             result
         }
         CompiledExpression::Not(child) => {
-            let excluded = evaluate_immutable_expression(child, index, range, universe, explain)?;
+            let excluded = evaluate_immutable_expression(
+                child,
+                index,
+                range,
+                universe,
+                explain,
+                result_limit,
+                false,
+            )?;
             universe.difference(&excluded)
         }
     })
@@ -4367,13 +4522,9 @@ fn immutable_cardinality_estimate(
 ) -> Result<u64, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => index.cardinality(term)?,
-        CompiledExpression::Range(term) => u64::try_from(
-            range
-                .ok_or(EngineError::Schema("range index is unavailable"))?
-                .lookup(term)?
-                .len(),
-        )
-        .unwrap_or(u64::MAX),
+        CompiledExpression::Range(term) => range
+            .ok_or(EngineError::Schema("range index is unavailable"))?
+            .estimated_cardinality(term)?,
         CompiledExpression::Residual { .. } => u64::try_from(universe).unwrap_or(u64::MAX),
         CompiledExpression::And(children) => {
             let mut estimate = u64::MAX;
@@ -4391,7 +4542,11 @@ fn immutable_cardinality_estimate(
                     child, index, range, universe,
                 )?);
             }
-            estimate.min(u64::try_from(universe).unwrap_or(u64::MAX))
+            if universe == 0 {
+                estimate
+            } else {
+                estimate.min(u64::try_from(universe).unwrap_or(u64::MAX))
+            }
         }
         CompiledExpression::Not(child) => {
             u64::try_from(universe).unwrap_or(u64::MAX).saturating_sub(
@@ -4407,6 +4562,8 @@ fn evaluate_mutable_expression(
     index: &MutableEqualityDelta,
     range: Option<&MutableRangeDelta>,
     universe: &CandidateSet,
+    result_limit: usize,
+    allow_driving_conjunct: bool,
 ) -> Result<CandidateSet, EngineError> {
     Ok(match expression {
         CompiledExpression::Equals(term) => CandidateSet::from_ids(index.lookup(term)?),
@@ -4417,14 +4574,45 @@ fn evaluate_mutable_expression(
         ),
         CompiledExpression::Residual { .. } => universe.clone(),
         CompiledExpression::And(children) => {
-            let mut sets = children
+            let mut ordered = children
                 .iter()
-                .map(|child| evaluate_mutable_expression(child, index, range, universe))
+                .map(|child| {
+                    mutable_cardinality_estimate(child, index, range, universe.len())
+                        .map(|estimate| (estimate, child))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            sets.sort_unstable_by_key(CandidateSet::len);
-            let mut sets = sets.into_iter();
-            let mut result = sets.next().unwrap_or_default();
-            for set in sets {
+            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
+            let mut ordered = ordered.into_iter();
+            let first = ordered.next();
+            let first_estimate = first.as_ref().map_or(0, |(estimate, _)| *estimate);
+            let mut result = first
+                .map(|(_, child)| {
+                    evaluate_mutable_expression(
+                        child,
+                        index,
+                        range,
+                        universe,
+                        result_limit,
+                        allow_driving_conjunct,
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default();
+            if allow_driving_conjunct && should_use_driving_conjunct(first_estimate, result_limit) {
+                return Ok(result);
+            }
+            for (_, child) in ordered {
+                if result.is_empty() {
+                    break;
+                }
+                let set = evaluate_mutable_expression(
+                    child,
+                    index,
+                    range,
+                    universe,
+                    result_limit,
+                    allow_driving_conjunct,
+                )?;
                 result.intersect_assign(&set);
             }
             result
@@ -4432,15 +4620,72 @@ fn evaluate_mutable_expression(
         CompiledExpression::Or(children) => {
             let mut result = CandidateSet::new();
             for child in children {
-                result.union_assign(evaluate_mutable_expression(child, index, range, universe)?);
+                result.union_assign(evaluate_mutable_expression(
+                    child,
+                    index,
+                    range,
+                    universe,
+                    result_limit,
+                    allow_driving_conjunct,
+                )?);
             }
             result
         }
         CompiledExpression::Not(child) => {
-            let excluded = evaluate_mutable_expression(child, index, range, universe)?;
+            let excluded =
+                evaluate_mutable_expression(child, index, range, universe, result_limit, false)?;
             universe.difference(&excluded)
         }
     })
+}
+
+fn mutable_cardinality_estimate(
+    expression: &CompiledExpression,
+    index: &MutableEqualityDelta,
+    range: Option<&MutableRangeDelta>,
+    universe: usize,
+) -> Result<u64, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => index.cardinality(term)?,
+        CompiledExpression::Range(term) => range
+            .ok_or(EngineError::Schema("range index is unavailable"))?
+            .estimated_cardinality(term)?,
+        CompiledExpression::Residual { .. } => u64::try_from(universe).unwrap_or(u64::MAX),
+        CompiledExpression::And(children) => {
+            let mut estimate = u64::MAX;
+            for child in children {
+                estimate =
+                    estimate.min(mutable_cardinality_estimate(child, index, range, universe)?);
+            }
+            estimate
+        }
+        CompiledExpression::Or(children) => {
+            let mut estimate = 0_u64;
+            for child in children {
+                estimate = estimate
+                    .saturating_add(mutable_cardinality_estimate(child, index, range, universe)?);
+            }
+            if universe == 0 {
+                estimate
+            } else {
+                estimate.min(u64::try_from(universe).unwrap_or(u64::MAX))
+            }
+        }
+        CompiledExpression::Not(child) => {
+            u64::try_from(universe).unwrap_or(u64::MAX).saturating_sub(
+                mutable_cardinality_estimate(child, index, range, universe)?
+                    .min(u64::try_from(universe).unwrap_or(u64::MAX)),
+            )
+        }
+    })
+}
+
+fn should_use_driving_conjunct(estimate: u64, result_limit: usize) -> bool {
+    estimate > 0
+        && u64::try_from(result_limit)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(LIMIT_AWARE_DRIVING_MULTIPLIER)
+            <= estimate
 }
 
 fn evaluate_record_expression(
@@ -5332,6 +5577,18 @@ mod tests {
 
         let remaining = candidates.difference(&CandidateSet::from_ids(vec![4]));
         assert_eq!(remaining.into_iter().collect::<Vec<_>>(), vec![2, 8]);
+    }
+
+    #[test]
+    fn sealed_document_router_binary_routes_disjoint_ranges_and_rejects_overlap() {
+        let router = SealedDocumentRouter::from_ranges([(1, 10), (20, 29), (40, 49)]);
+        assert_eq!(router.disjoint_candidate(1), Some(Some(0)));
+        assert_eq!(router.disjoint_candidate(25), Some(Some(1)));
+        assert_eq!(router.disjoint_candidate(35), Some(Some(2)));
+        assert_eq!(router.disjoint_candidate(50), Some(None));
+
+        let overlapping = SealedDocumentRouter::from_ranges([(1, 20), (10, 29)]);
+        assert_eq!(overlapping.disjoint_candidate(15), None);
     }
 
     #[test]

@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "benchmark": "phase0-engine-hot-path",
+  "timestamp_epoch_seconds": 1787362291,
+  "records": 50000,
+  "iterations": 20000,
+  "sealed_generations": 8,
+  "workloads": [
+    {
+      "name": "canonical-string-key-encode",
+      "operations": 20000,
+      "operations_per_second": 4117768.1696520485,
+      "latency_nanoseconds": {
+        "minimum": 100,
+        "p50": 200,
+        "p95": 200,
+        "p99": 200,
+        "p999": 300,
+        "maximum": 21311
+      },
+      "checksum": 64424508177
+    },
+    {
+      "name": "record-parse-checksum-validate",
+      "operations": 20000,
+      "operations_per_second": 2195944.0912634362,
+      "latency_nanoseconds": {
+        "minimum": 300,
+        "p50": 400,
+        "p95": 400,
+        "p99": 400,
+        "p999": 8503,
+        "maximum": 56415
+      },
+      "checksum": 12884901261
+    },
+    {
+      "name": "active-primary-hit",
+      "operations": 20000,
+      "operations_per_second": 308387.8408842096,
+      "latency_nanoseconds": {
+        "minimum": 2500,
+        "p50": 2701,
+        "p95": 3501,
+        "p99": 5403,
+        "p999": 63615,
+        "maximum": 365823
+      },
+      "checksum": 811748816883
+    },
+    {
+      "name": "sealed-primary-hit",
+      "operations": 20000,
+      "operations_per_second": 312036.8203448007,
+      "latency_nanoseconds": {
+        "minimum": 2200,
+        "p50": 2701,
+        "p95": 4103,
+        "p99": 7903,
+        "p999": 68607,
+        "maximum": 310271
+      },
+      "checksum": 811748816883
+    },
+    {
+      "name": "primary-key-miss",
+      "operations": 20000,
+      "operations_per_second": 910340.5584028985,
+      "latency_nanoseconds": {
+        "minimum": 400,
+        "p50": 800,
+        "p95": 1100,
+        "p99": 2801,
+        "p999": 36031,
+        "maximum": 1499135
+      },
+      "checksum": 4294966983
+    },
+    {
+      "name": "primary-key-only-projection",
+      "operations": 20000,
+      "operations_per_second": 413182.16375235515,
+      "latency_nanoseconds": {
+        "minimum": 1700,
+        "p50": 2101,
+        "p95": 2501,
+        "p99": 3001,
+        "p999": 45823,
+        "maximum": 269311
+      },
+      "checksum": 103079214456
+    },
+    {
+      "name": "two-field-projection",
+      "operations": 20000,
+      "operations_per_second": 286480.4161987487,
+      "latency_nanoseconds": {
+        "minimum": 2600,
+        "p50": 3001,
+        "p95": 3701,
+        "p99": 6603,
+        "p999": 58911,
+        "maximum": 316927
+      },
+      "checksum": 811748816883
+    },
+    {
+      "name": "full-projection",
+      "operations": 20000,
+      "operations_per_second": 302500.4688757268,
+      "latency_nanoseconds": {
+        "minimum": 2400,
+        "p50": 2901,
+        "p95": 3401,
+        "p99": 5003,
+        "p999": 49503,
+        "maximum": 187007
+      },
+      "checksum": 811748816883
+    },
+    {
+      "name": "string-equality-index",
+      "operations": 20000,
+      "operations_per_second": 11270.036152021969,
+      "latency_nanoseconds": {
+        "minimum": 42688,
+        "p50": 79935,
+        "p95": 131007,
+        "p99": 234751,
+        "p999": 482047,
+        "maximum": 1092607
+      },
+      "checksum": 214748363814
+    }
+  ]
+}
