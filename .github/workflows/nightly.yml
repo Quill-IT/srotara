@@ -79,6 +79,9 @@ jobs:
           cargo build --release --locked -p srotara-benchmarks --bin catalog-load
           cargo build --release --locked -p srotara-benchmarks --bin primary-layout-bench
           cargo build --release --locked -p srotara-benchmarks --bin engine-hot-path-bench
+          cargo build --release --locked -p srotara-benchmarks --bin mutable-equality-write-bench
+          cargo build --release --locked -p srotara-benchmarks --bin mutable-document-write-bench
+          cargo build --release --locked -p srotara-benchmarks --bin range-publish-bench
           cargo build --release --locked -p srotara-benchmarks --bin open-loop-load
 
       - name: Repeated server lifecycle
@@ -122,6 +125,27 @@ jobs:
             --records 50000 \
             --iterations 100000 \
             --output artifacts/phase0-engine-hot-path.json
+
+      - name: Dense mutable equality write and space benchmark
+        run: |
+          target/release/mutable-equality-write-bench \
+            --records 50000 \
+            --mapped-bytes 16777216 \
+            --output artifacts/mutable-equality-write.json
+
+      - name: Ordered mutable document write and space benchmark
+        run: |
+          target/release/mutable-document-write-bench \
+            --records 50000 \
+            --mapped-bytes 33554432 \
+            --output artifacts/mutable-document-write.json
+
+      - name: Immutable range V2 publish and space benchmark
+        run: |
+          target/release/range-publish-bench \
+            --entries 50000 \
+            --iterations 10 \
+            --output artifacts/range-publish.json
 
       - name: Phase 7 production TLS, mTLS, authorization, and principal fairness
         run: |

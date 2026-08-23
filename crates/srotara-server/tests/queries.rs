@@ -84,6 +84,38 @@ fn definition() -> catalog::CollectionDefinition {
     }
 }
 
+fn dense_candidate_definition() -> catalog::CollectionDefinition {
+    catalog::CollectionDefinition {
+        name: "DenseCandidates".to_owned(),
+        schema_version: 1,
+        expiration: catalog::ExpirationPolicy::default(),
+        fields: vec![
+            catalog::FieldDefinition {
+                name: "id".to_owned(),
+                value_type: catalog::ValueType::String,
+                cardinality: catalog::Cardinality::Scalar,
+                key: true,
+                index: None,
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+            catalog::FieldDefinition {
+                name: "cohort".to_owned(),
+                value_type: catalog::ValueType::String,
+                cardinality: catalog::Cardinality::Scalar,
+                key: false,
+                index: Some(catalog::IndexDefinition {
+                    index_type: catalog::IndexType::String,
+                }),
+                nullable: Some(false),
+                precision: None,
+                scale: None,
+            },
+        ],
+    }
+}
+
 fn equals(field: &str, kind: api::field_value::Kind) -> api::QueryExpression {
     api::QueryExpression {
         node: Some(api::query_expression::Node::Equals(
@@ -188,6 +220,59 @@ async fn execute(
         })
         .await
         .expect("query")
+        .into_inner()
+}
+
+#[allow(deprecated)]
+async fn execute_limit(
+    client: &mut QueryServiceClient<tonic::transport::Channel>,
+    expression: api::QueryExpression,
+    limit: u32,
+) -> api::QueryResponse {
+    client
+        .execute_query(api::ExecuteQueryRequest {
+            collection: "Searchable".to_owned(),
+            query: Vec::new(),
+            expression: Some(expression),
+            fields: vec!["category".to_owned()],
+            limit,
+            explain: true,
+            cursor: String::new(),
+            custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
+        })
+        .await
+        .expect("limited query")
+        .into_inner()
+}
+
+#[allow(deprecated)]
+async fn execute_named_limit(
+    client: &mut QueryServiceClient<tonic::transport::Channel>,
+    collection: &str,
+    expression: api::QueryExpression,
+    limit: u32,
+) -> api::QueryResponse {
+    client
+        .execute_query(api::ExecuteQueryRequest {
+            collection: collection.to_owned(),
+            query: Vec::new(),
+            expression: Some(expression),
+            fields: vec!["id".to_owned()],
+            limit,
+            explain: true,
+            cursor: String::new(),
+            custom_predicate: None,
+            consistency: 0,
+            partial_result_policy: 0,
+            topology_epoch: 0,
+            response_format: api::DocumentResponseFormat::Json.into(),
+        })
+        .await
+        .expect("named limited query")
         .into_inner()
 }
 
@@ -334,6 +419,73 @@ async fn real_server_equality_arrays_null_boolean_stale_postings_and_restart() {
     assert!(
         limited_explain.immutable_posting_lookups < explain.immutable_posting_lookups,
         "small limits should defer non-driving conjunct postings"
+    );
+
+    let dense_equality = execute_limit(&mut queries, shared.clone(), 1).await;
+    assert_eq!(dense_equality.documents.len(), 1);
+    let dense_equality_explain = dense_equality.explain.expect("dense equality explain");
+    assert_eq!(
+        dense_equality_explain.candidate_documents, 2,
+        "the stale posting for replaced document 1 is consumed before the first live match"
+    );
+    assert!(dense_equality_explain.plan.contains("lazy-posting-cursors"));
+
+    let dense_union = execute_limit(
+        &mut queries,
+        or(vec![
+            equals(
+                "category",
+                api::field_value::Kind::StringValue("even".to_owned()),
+            ),
+            equals(
+                "category",
+                api::field_value::Kind::StringValue("odd".to_owned()),
+            ),
+        ]),
+        1,
+    )
+    .await;
+    assert_eq!(dense_union.documents.len(), 1);
+    assert_eq!(
+        dense_union
+            .explain
+            .expect("dense union explain")
+            .candidate_documents,
+        1
+    );
+
+    let anchored_not = execute_limit(
+        &mut queries,
+        and(vec![
+            shared.clone(),
+            not(equals(
+                "tags",
+                api::field_value::Kind::StringValue("fifth".to_owned()),
+            )),
+        ]),
+        1,
+    )
+    .await;
+    assert_eq!(anchored_not.documents.len(), 1);
+    let anchored_not_explain = anchored_not.explain.expect("anchored NOT explain");
+    assert_eq!(anchored_not_explain.candidate_documents, 1);
+    assert_eq!(anchored_not_explain.mutable_records_scanned, 0);
+
+    let standalone_not = execute_limit(
+        &mut queries,
+        not(equals(
+            "category",
+            api::field_value::Kind::StringValue("even".to_owned()),
+        )),
+        1,
+    )
+    .await;
+    assert_eq!(standalone_not.documents.len(), 1);
+    let standalone_not_explain = standalone_not.explain.expect("standalone NOT explain");
+    assert_eq!(standalone_not_explain.candidate_documents, 1);
+    assert_eq!(
+        standalone_not_explain.mutable_records_scanned, 0,
+        "standalone NOT must seek the ordered mmap universe rather than enumerate hash slots"
     );
 
     let typed = queries
@@ -939,4 +1091,80 @@ async fn corrupt_sealed_range_quarantines_only_affected_collection() {
         .expect_err("quarantined range collection");
     assert_eq!(error.code(), tonic::Code::DataLoss);
     server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn real_server_dense_active_posting_is_lazy_and_rebuilds_after_restart() {
+    let data = tempdir().expect("persistent data");
+    let options = TestServerOptions {
+        data_dir: Some(data.path().to_path_buf()),
+        collections: vec![dense_candidate_definition()],
+        recovery_log_bytes: 32 * 1024 * 1024,
+        primary_delta_bytes: 32 * 1024 * 1024,
+        flush_interval_ms: 60_000,
+        performance_sample_rate: 1,
+        ..TestServerOptions::default()
+    };
+    let server = TestServer::start(options.clone()).await.expect("start");
+    let mut documents = DocumentServiceClient::connect(server.endpoint())
+        .await
+        .expect("documents");
+    for index in 0..4_200 {
+        let json = serde_json::to_vec(&serde_json::json!({
+            "id": format!("dense-{index:05}"),
+            "cohort": "all",
+        }))
+        .expect("dense JSON");
+        documents
+            .put_document(api::PutDocumentRequest {
+                collection: "DenseCandidates".to_owned(),
+                document: Some(api::DocumentInput {
+                    representation: Some(api::document_input::Representation::Json(json)),
+                }),
+                expiration: None,
+            })
+            .await
+            .expect("put dense document");
+    }
+    let replacement = serde_json::to_vec(&serde_json::json!({
+        "id": "dense-00000",
+        "cohort": "other",
+    }))
+    .expect("replacement JSON");
+    documents
+        .put_document(api::PutDocumentRequest {
+            collection: "DenseCandidates".to_owned(),
+            document: Some(api::DocumentInput {
+                representation: Some(api::document_input::Representation::Json(replacement)),
+            }),
+            expiration: None,
+        })
+        .await
+        .expect("replace first dense document");
+    let mut queries = QueryServiceClient::connect(server.endpoint())
+        .await
+        .expect("queries");
+    let expression = equals(
+        "cohort",
+        api::field_value::Kind::StringValue("all".to_owned()),
+    );
+    let result = execute_named_limit(&mut queries, "DenseCandidates", expression.clone(), 1).await;
+    assert_eq!(ids(&result), BTreeSet::from(["dense-00001".to_owned()]));
+    let explain = result.explain.expect("dense active explain");
+    assert_eq!(explain.candidate_documents, 2);
+    assert_eq!(explain.validated_documents, 2);
+    assert!(explain.plan.contains("lazy-posting-cursors"));
+    server.shutdown().await.expect("shutdown");
+
+    let server = TestServer::start(options).await.expect("restart");
+    let mut queries = QueryServiceClient::connect(server.endpoint())
+        .await
+        .expect("restarted queries");
+    let recovered = execute_named_limit(&mut queries, "DenseCandidates", expression, 1).await;
+    assert_eq!(ids(&recovered), BTreeSet::from(["dense-00001".to_owned()]));
+    let recovered_explain = recovered.explain.expect("recovered dense explain");
+    assert_eq!(recovered_explain.candidate_documents, 2);
+    assert_eq!(recovered_explain.validated_documents, 2);
+    server.shutdown().await.expect("shutdown restarted server");
 }

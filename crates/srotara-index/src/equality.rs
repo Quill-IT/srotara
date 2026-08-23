@@ -324,6 +324,46 @@ pub struct EqualityIndex {
     value_length: usize,
 }
 
+/// Ordered cursor over one immutable equality posting.
+#[derive(Debug)]
+pub struct EqualityPostingCursor<'a> {
+    inner: EqualityPostingCursorInner<'a>,
+    current: Option<u64>,
+}
+
+#[derive(Debug)]
+enum EqualityPostingCursorInner<'a> {
+    Dense {
+        bytes: &'a [u8],
+        base: u64,
+        span: u64,
+    },
+    Owned {
+        ids: Vec<u64>,
+        position: usize,
+    },
+}
+
+impl EqualityPostingCursor<'_> {
+    /// Returns the first posting identity greater than or equal to `target`.
+    pub fn next_at_or_after(&mut self, target: u64) -> Result<Option<u64>, EqualityError> {
+        if self.current.is_some_and(|current| current >= target) {
+            return Ok(self.current);
+        }
+        self.current = match &mut self.inner {
+            EqualityPostingCursorInner::Dense { bytes, base, span } => {
+                dense_next_at_or_after(bytes, *base, *span, target)?
+            }
+            EqualityPostingCursorInner::Owned { ids, position } => {
+                let remaining = &ids[*position..];
+                *position = position.saturating_add(remaining.partition_point(|id| *id < target));
+                ids.get(*position).copied()
+            }
+        };
+        Ok(self.current)
+    }
+}
+
 impl EqualityIndex {
     /// Opens and validates both files and every dictionary reference.
     pub fn open(dictionary_path: &Path, posting_path: &Path) -> Result<Self, EqualityError> {
@@ -400,6 +440,55 @@ impl EqualityIndex {
             }
         }
         Ok(None)
+    }
+
+    /// Opens an ordered posting cursor without decoding dense bitmaps to a document-ID vector.
+    pub fn posting_cursor(
+        &self,
+        term: &EqualityTerm,
+    ) -> Result<Option<EqualityPostingCursor<'_>>, EqualityError> {
+        let Some(ordinal) = self.find_ordinal(term)? else {
+            return Ok(None);
+        };
+        let dictionary = self.dictionary_payload()?;
+        let entry = self.entry(dictionary, ordinal)?;
+        let representation = PostingRepresentation::try_from(entry[16])?;
+        let offset = usize_from_u64(read_u64(entry, 24)?)?;
+        let length = usize::try_from(read_u32(entry, 32)?)
+            .map_err(|_| EqualityError::Corrupt("posting length"))?;
+        let cardinality = usize::try_from(read_u32(entry, 36)?)
+            .map_err(|_| EqualityError::Corrupt("posting cardinality"))?;
+        let posting = checked_slice(self.posting_payload()?, offset, length)?;
+        let inner = if representation == PostingRepresentation::Dense {
+            if posting.len() < 16 {
+                return Err(EqualityError::Corrupt("dense header"));
+            }
+            let base = read_u64(posting, 0)?;
+            let span = read_u64(posting, 8)?;
+            let words = usize::try_from(span.saturating_add(63) / 64)
+                .map_err(|_| EqualityError::Corrupt("dense words"))?;
+            if posting.len() != 16_usize.saturating_add(words.saturating_mul(8)) {
+                return Err(EqualityError::Corrupt("dense length"));
+            }
+            EqualityPostingCursorInner::Dense {
+                bytes: posting,
+                base,
+                span,
+            }
+        } else {
+            let ids = decode_posting(representation, posting, cardinality)?;
+            if ids.len() != cardinality
+                || ids.first().copied() != Some(read_u64(entry, 40)?)
+                || ids.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err(EqualityError::Corrupt("posting content"));
+            }
+            EqualityPostingCursorInner::Owned { ids, position: 0 }
+        };
+        Ok(Some(EqualityPostingCursor {
+            inner,
+            current: None,
+        }))
     }
 
     /// Exact stored cardinality without decoding the posting.
@@ -529,6 +618,50 @@ impl EqualityIndex {
             length,
         )?)
     }
+}
+
+fn dense_next_at_or_after(
+    bytes: &[u8],
+    base: u64,
+    span: u64,
+    target: u64,
+) -> Result<Option<u64>, EqualityError> {
+    let Some(mut relative) = target.max(base).checked_sub(base) else {
+        return Ok(None);
+    };
+    if relative >= span {
+        return Ok(None);
+    }
+    let word_count = span.saturating_add(63) / 64;
+    let mut word_ordinal = relative / 64;
+    while word_ordinal < word_count {
+        let word_offset = 16_usize
+            .checked_add(
+                usize::try_from(word_ordinal)
+                    .map_err(|_| EqualityError::Corrupt("dense word offset"))?
+                    .saturating_mul(8),
+            )
+            .ok_or(EqualityError::Corrupt("dense word offset"))?;
+        let mut word = read_u64(bytes, word_offset)?;
+        let first_bit =
+            u32::try_from(relative % 64).map_err(|_| EqualityError::Corrupt("dense bit offset"))?;
+        word &= u64::MAX.checked_shl(first_bit).unwrap_or(0);
+        if word != 0 {
+            let candidate = word_ordinal
+                .saturating_mul(64)
+                .saturating_add(u64::from(word.trailing_zeros()));
+            if candidate < span {
+                return base
+                    .checked_add(candidate)
+                    .map(Some)
+                    .ok_or(EqualityError::Corrupt("dense document identity"));
+            }
+            return Ok(None);
+        }
+        word_ordinal = word_ordinal.saturating_add(1);
+        relative = word_ordinal.saturating_mul(64);
+    }
+    Ok(None)
 }
 
 fn choose_representation(ids: &[u64]) -> Result<PostingRepresentation, EqualityError> {
@@ -854,15 +987,13 @@ mod tests {
             .publish(&dictionary, &postings, [7; 16], 1, 1)
             .expect("publish");
         for (name, expected) in cases {
-            let (representation, actual) = index
-                .lookup(&EqualityTerm {
-                    field_id: 1,
-                    value_type: 1,
-                    is_null: false,
-                    value: name.as_bytes().to_vec(),
-                })
-                .expect("lookup")
-                .expect("term");
+            let term = EqualityTerm {
+                field_id: 1,
+                value_type: 1,
+                is_null: false,
+                value: name.as_bytes().to_vec(),
+            };
+            let (representation, actual) = index.lookup(&term).expect("lookup").expect("term");
             assert_eq!(actual, expected);
             assert_eq!(
                 representation,
@@ -874,6 +1005,17 @@ mod tests {
                     _ => unreachable!(),
                 }
             );
+            let mut cursor = index
+                .posting_cursor(&term)
+                .expect("cursor")
+                .expect("posting");
+            let mut cursor_ids = Vec::new();
+            let mut target = 1_u64;
+            while let Some(document_id) = cursor.next_at_or_after(target).expect("cursor next") {
+                cursor_ids.push(document_id);
+                target = document_id.saturating_add(1);
+            }
+            assert_eq!(cursor_ids, expected);
         }
     }
 

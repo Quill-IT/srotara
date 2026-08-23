@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "benchmark": "mutable-equality-dense-write",
+  "timestamp_epoch_seconds": 1787498764,
+  "records": 50000,
+  "mapped_bytes": 16777216,
+  "used_bytes": 1177928,
+  "operations_per_second": 2898483.513425776,
+  "latency_nanoseconds": {
+    "minimum": 200,
+    "p50": 300,
+    "p95": 400,
+    "p99": 600,
+    "p999": 1100,
+    "maximum": 49919
+  },
+  "checksum": 6553461393
+}

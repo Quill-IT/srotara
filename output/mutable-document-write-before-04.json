@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "benchmark": "mutable-document-ordered-write",
+  "timestamp_epoch_seconds": 1787501789,
+  "records": 50000,
+  "mapped_bytes": 33554432,
+  "used_bytes": 20971712,
+  "operations_per_second": 2599049.7873977274,
+  "latency_nanoseconds": {
+    "minimum": 1,
+    "p50": 200,
+    "p95": 1700,
+    "p99": 2201,
+    "p999": 3101,
+    "maximum": 26703
+  },
+  "checksum": 6553461393
+}

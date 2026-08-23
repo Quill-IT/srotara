@@ -387,8 +387,22 @@ pairs.
 ## 12. Range run
 
 Common kind/block kind: `8`. Entries sort by `(field_id, value_type, sortable_key, document_id)`.
-The 32-byte payload header contains magic `SRTRRNG1`, entry count, entry-section relative offset,
-and entry-section byte length. Every entry is 40 bytes:
+Readers continue to accept the original 32-byte `SRTRRNG1` payload header containing entry count,
+entry-section relative offset, and entry-section byte length. New publication writes a 64-byte
+`SRTRRNG2` payload header:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | Magic `SRTRRNG2` |
+| 8 | 8 | Entry count |
+| 16 | 8 | Entry-section relative offset, currently 64 |
+| 24 | 8 | Entry-section byte length |
+| 32 | 8 | Value-block count |
+| 40 | 8 | Value-block-directory relative offset |
+| 48 | 8 | Value-block-directory byte length |
+| 56 | 8 | Posting-section relative offset |
+
+Every entry remains 40 bytes:
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -405,6 +419,36 @@ and entry-section byte length. Every entry is 40 bytes:
 big-endian `u32`; scaled decimals use sign-bit-flipped big-endian `u128`. FLOAT64 normalizes
 `-0` to `0`; positive encodings flip the sign bit and negative encodings invert all bits.
 Infinities are permitted and indexed NaN is rejected.
+
+`SRTRRNG2` divides each `(field_id, value_type)` run into consecutive blocks of at most 512 range
+entries without splitting or reordering the canonical entry section. Its directory contains one
+fixed 48-byte record per block:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 2 | Field ID |
+| 2 | 1 | Record value-type tag |
+| 3 | 1 | Posting encoding: `0` absolute `u64`, `1` base plus `u32` deltas |
+| 4 | 4 | Range-entry count, `1..512` |
+| 8 | 8 | First range-entry ordinal |
+| 16 | 4 | Sorted unique posting count |
+| 20 | 4 | Reserved zero |
+| 24 | 8 | Posting relative offset |
+| 32 | 8 | Posting byte length |
+| 40 | 4 | CRC32C over the complete posting bytes |
+| 44 | 4 | CRC32C over directory bytes `[0,44)` |
+
+Encoding `0` stores `posting_count` sorted little-endian `u64` document IDs. Encoding `1` stores
+the first document ID as a little-endian `u64`, followed by `posting_count - 1` little-endian
+`u32` deltas from that base; it is selected only when the block span fits `u32`. Blocks cover the
+entry section exactly, directory and posting offsets are contiguous, and every posting must equal
+the sorted unique document IDs in its entry block. Open validates coverage, identity, ordering,
+lengths, reserved bytes, and both checksums before publication to readers.
+
+A query still binary-seeks its exact value bounds in the canonical sorted entries. Fully covered
+value blocks are merged through direct document-ID seeks over mapped postings. At most two partial
+boundary blocks are decoded into a bounded cursor buffer. The physical posting offset is local
+derived metadata and is never a logical or distributed identity.
 
 The active range delta uses common kind `11`, a 64-byte header at absolute offset 64 with magic
 `SRTRRDL1`, entry count, entry capacity, CRC32C over bytes `[0,24)`, and reserved zeros. Fixed
@@ -490,18 +534,76 @@ single-writer and bounded by the 70% load factor, 64-probe limit, and mapped key
 Phase 3 adds two rebuildable mutable-delta roles, each with the same common file kind:
 
 - `SRTREDL1` is an exact-term open-addressed table. Its 64-byte slots store term fingerprint,
-  canonical-value offset/length, field/type/null identity, posting-chain head, cardinality,
-  probe distance, and CRC32C. Full value bytes are verified. The append arena stores aligned term
-  bytes and 24-byte `(document_id, next_offset, CRC32C)` posting nodes. It is bounded by a 70% load
-  factor, 64 probes, and mapping capacity.
+  canonical-value offset/length, field/type/null identity, posting pointer, cardinality upper bound,
+  probe distance, and CRC32C. Full value bytes are verified. Flag bit 2 selects the posting
+  representation. When clear, the pointer addresses a newest-first chain of 24-byte
+  `(document_id, next_offset, CRC32C)` nodes. When set, it addresses the base-relative mapped bitmap
+  described below. The table is bounded by a 70% load factor, 64 probes, and mapping capacity.
 - `SRTRDDL1` is a document-ID open-addressed table. Its 80-byte slots store document ID, current
   recovery generation/offset/length, schema and document versions, commit sequence, expiration,
   tombstone flag, probe distance, and CRC32C. It provides direct validation of mutable posting
-  candidates without a record-generation scan.
+  candidates without a record-generation scan. Its 128-byte header stores slot count, entry count,
+  append-arena tail, ordered-document-bitmap offset, CRC32C over bytes `[0,40)`, and reserved
+  zeros. A zero bitmap offset is valid only when the entry count is zero.
 
 Both roles are derived from the authoritative recovery generation on restart and are safe to
 discard. Replacement/delete history can leave stale posting nodes; newest document lookup and full
 predicate validation prevent those nodes from affecting results.
+
+### 15.1 Mutable equality dense bitmap
+
+A chain posting may promote only at a power-of-two posting count of at least 4,096 and only when
+its deduplicated document IDs occupy at least 12.5% of their span. Promotion writes a new bitmap
+block to the append arena and then publishes its pointer and flag through the checksummed term slot.
+Old chain nodes and superseded bitmap blocks are ignored and reclaimed when the active generation
+is sealed; they are never overwritten or exposed as durable identities.
+
+The 32-byte bitmap header is:
+
+| Relative offset | Size | Meaning |
+|---:|---:|---|
+| 0 | 8 | Magic `SRTMBM1\0` |
+| 8 | 8 | 64-aligned base document ID |
+| 16 | 8 | Power-of-two bitmap capacity in bits, at least 4,096 |
+| 24 | 4 | CRC32C over bytes `[0,24)` |
+| 28 | 4 | Reserved zero |
+
+The header is followed by `ceil(capacity_bits / 64)` fixed 16-byte words:
+
+| Relative word offset | Size | Meaning |
+|---:|---:|---|
+| 0 | 8 | Little-endian bitmap bits |
+| 8 | 4 | CRC32C over the eight bitmap bytes |
+| 12 | 4 | Reserved zero |
+
+Bit `document_id - base_document_id` represents a candidate. A document ID outside the current
+span triggers a geometrically sized copy-on-write bitmap block; the slot pointer is updated only
+after the complete new block has been written. Ordinary updates validate and replace one
+checksummed word. The slot cardinality remains an upper bound on posting additions and can exceed
+the number of set bits because replacement history may repeat a document ID.
+
+The delta is derived, not authoritative: recovery rebuilds it from checksummed record/recovery
+frames. A corrupt header, word, offset, or reserved field fails closed during a live query. A crash
+during promotion or growth cannot make an incomplete block reachable through an acknowledged
+authoritative record after recovery rebuild.
+
+### 15.2 Mutable ordered-document bitmap
+
+`SRTRDDL1` appends one base-relative dense bitmap with the same 32-byte header and fixed 16-byte
+checksummed-word layout as section 15.1, except its magic is `SRTDBM1\0`. Every occupied document
+slot has its document-ID bit set, including a current tombstone. The bitmap is therefore a safe
+ordered universe superset; normal current-record visibility, expiration, tombstone, and complete
+predicate validation remain authoritative.
+
+The first insert appends a minimum 4,096-bit block. An ID outside its span writes a geometrically
+sized copy-on-write block and publishes the new pointer through the delta header after the block is
+complete. Replacements do not add a bit or change cardinality. A bounded runtime cache may retain
+one already validated word value to avoid rereading it on sequential inserts, but every update is
+written immediately to the checksummed mapped word and live queries read the mapping.
+
+The bitmap and table are recreated by recovery replay rather than reopened as authoritative state.
+An interrupted bitmap update cannot lose an acknowledged record; replay reconstructs it from the
+recovery log. Live header/word corruption and runtime/header metadata disagreement fail closed.
 
 ## 16. Storage maintenance manifest
 

@@ -121,14 +121,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             value: QueryValue::String("group-0002".to_owned()),
         })),
     ]);
+    let standalone_not = Expression::Not(Box::new(equality.clone()));
     let range_one = numeric_range(10_000, 10_000);
     let range_hundred = numeric_range(10_000, 10_099);
     let range_ten_thousand = numeric_range(10_000, 19_999);
     let mutable_storage = engine.status("Phase0HotPath")?;
-    let mut workloads = Vec::with_capacity(64);
+    let mut workloads = Vec::with_capacity(96);
     let full_result_iterations = arguments.iterations.div_ceil(100).clamp(5, 50);
     let candidate_matrix = [
-        ("dense-equality", &dense_equality, arguments.records),
+        (
+            "dense-equality",
+            &dense_equality,
+            arguments.records.min(10_000),
+        ),
         (
             "sparse-equality",
             &equality,
@@ -139,17 +144,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &selective_boolean,
             arguments.records.div_ceil(1_000),
         ),
-        ("dense-or", &dense_union, arguments.records),
+        ("dense-or", &dense_union, arguments.records.min(10_000)),
         (
             "selective-and-not",
             &anchored_not,
             arguments.records.div_ceil(1_000),
         ),
+        (
+            "standalone-not",
+            &standalone_not,
+            arguments
+                .records
+                .saturating_sub(arguments.records.div_ceil(1_000))
+                .min(10_000),
+        ),
+    ];
+    let range_matrix = [
+        ("range-1", &range_one, 1),
+        ("range-100", &range_hundred, 100),
+        ("range-10000", &range_ten_thousand, 10_000),
     ];
     measure_candidate_matrix(
         &engine,
         "mutable",
         &candidate_matrix,
+        &primary_projection,
+        arguments.iterations,
+        full_result_iterations,
+        &mut workloads,
+    )?;
+    measure_candidate_matrix(
+        &engine,
+        "mutable",
+        &range_matrix,
         &primary_projection,
         arguments.iterations,
         full_result_iterations,
@@ -205,6 +232,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &engine,
         "sealed",
         &candidate_matrix,
+        &primary_projection,
+        arguments.iterations,
+        full_result_iterations,
+        &mut workloads,
+    )?;
+    measure_candidate_matrix(
+        &engine,
+        "sealed",
+        &range_matrix,
         &primary_projection,
         arguments.iterations,
         full_result_iterations,
@@ -584,7 +620,7 @@ fn measure_candidate_matrix(
             ("limit-1", 1, iterations),
             ("limit-10", 10, iterations),
             ("limit-100", 100, iterations),
-            ("all", *full_limit, full_result_iterations),
+            ("limit-max", *full_limit, full_result_iterations),
         ] {
             let name = format!("candidate-{storage}-{expression_name}-{limit_name}");
             results.push(measure_query(&name, operations, |_| {

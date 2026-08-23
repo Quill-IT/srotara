@@ -14,7 +14,6 @@ use std::time::{Duration as StdDuration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
-use roaring::RoaringTreemap;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use srotara_catalog::{
@@ -24,10 +23,11 @@ use srotara_catalog::{
 use srotara_functions::FunctionError;
 use srotara_index::{
     DocumentTable, DocumentTableBuilder, DocumentTableEntry, EqualityBuilder, EqualityError,
-    EqualityIndex, EqualityTerm, ImmutablePrimaryBuilder, MutableDocumentDelta,
-    MutableEqualityDelta, MutablePrimaryDelta, MutableRangeDelta, PrimaryEntry, PrimaryError,
-    PrimaryIndex, PrimaryRecordRef, RangeBound, RangeBuilder, RangeEntry, RangeError, RangeIndex,
-    RangeTerm,
+    EqualityIndex, EqualityPostingCursor, EqualityTerm, ImmutablePrimaryBuilder,
+    MutableDocumentDelta, MutableDocumentPostingCursor, MutableEqualityDelta,
+    MutableEqualityPostingCursor, MutablePrimaryDelta, MutableRangeDelta,
+    MutableRangePostingCursor, PrimaryEntry, PrimaryError, PrimaryIndex, PrimaryRecordRef,
+    RangeBound, RangeBuilder, RangeEntry, RangeError, RangeIndex, RangePostingCursor, RangeTerm,
 };
 use srotara_query::{
     ComparisonOperator, Expression, MAX_QUERY_LIMIT, QueryBound, QueryModelError, QueryValue,
@@ -1921,11 +1921,11 @@ impl CollectionStore {
                         .map_or(0, MutableEqualityDelta::mapped_bytes)
                         .try_into()
                         .unwrap_or(u64::MAX),
-                ),
+            ),
             plan: if predicate.is_some() {
-                "typed-postings/range-runs -> limit-aware-driving-index/boolean-set -> residual/current-primary-validation -> wasm-predicate -> projection"
+                "lazy-posting-cursors/range-block-cursors -> cardinality-ordered-boolean-cursors -> residual/current-primary-validation -> wasm-predicate -> projection"
             } else {
-                "typed-postings/range-runs -> limit-aware-driving-index/boolean-set -> residual/current-primary-validation -> projection"
+                "lazy-posting-cursors/range-block-cursors -> cardinality-ordered-boolean-cursors -> residual/current-primary-validation -> projection"
             }
             .to_owned(),
             planning_ns,
@@ -1935,65 +1935,59 @@ impl CollectionStore {
         };
         let mut read_trace = ReadPerformanceTrace::default();
         let candidate_started = timing_enabled.then(Instant::now);
-        let mut candidates = CandidateSet::new();
+        let mut generation_plans = Vec::with_capacity(state.sealed.len().saturating_add(1));
         for sealed in &state.sealed {
             let Some(index) = sealed.equality.as_ref() else {
                 continue;
             };
-            let universe = if expression_contains_not(&compiled) {
-                sealed_universe(sealed)?
-            } else {
-                CandidateSet::new()
-            };
-            candidates.union_assign(evaluate_immutable_expression(
+            generation_plans.push(build_immutable_candidate_plan(
                 &compiled,
                 index,
                 sealed.range.as_ref(),
-                &universe,
+                sealed,
                 &mut explain,
                 limit,
                 true,
             )?);
-            if candidates.len() > MAX_QUERY_CANDIDATES {
-                return Err(EngineError::ResourceExhausted);
-            }
         }
 
         if let Some(delta) = state.equality.as_ref() {
-            let mut mutable_universe = CandidateSet::new();
-            if expression_contains_not(&compiled) {
-                state.current_documents.for_each(|entry| {
-                    if primary_record_visible(entry.record, visible, now) {
-                        mutable_universe.insert(entry.document_id);
-                    }
-                    Ok(())
-                })?;
-                explain.mutable_records_scanned =
-                    u64::try_from(mutable_universe.len()).unwrap_or(u64::MAX);
-            }
-            candidates.union_assign(evaluate_mutable_expression(
+            generation_plans.push(build_mutable_candidate_plan(
                 &compiled,
                 delta,
                 state.range.as_ref(),
-                &mutable_universe,
+                &state.current_documents,
+                visible,
+                now,
+                &mut explain,
                 limit,
                 true,
             )?);
         }
-        if candidates.len() > MAX_QUERY_CANDIDATES {
-            return Err(EngineError::ResourceExhausted);
-        }
-        explain.candidate_documents = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+        let mut candidates = union_plan(generation_plans).cursor;
         explain.candidate_generation_ns = elapsed_optional_ns(candidate_started);
 
-        let mut documents = Vec::with_capacity(limit.min(candidates.len()));
-        for document_id in candidates {
-            if document_id <= after_document_id {
-                continue;
-            }
-            if documents.len() == limit {
+        let mut documents = Vec::with_capacity(limit);
+        let mut candidate_target = after_document_id.checked_add(1);
+        let mut candidate_work = CandidateWorkBudget::default();
+        while documents.len() < limit {
+            let Some(target) = candidate_target else {
                 break;
+            };
+            let candidate_step_started = timing_enabled.then(Instant::now);
+            let candidate = candidates.next_at_or_after(target, &mut candidate_work)?;
+            explain.candidate_generation_ns = explain
+                .candidate_generation_ns
+                .saturating_add(elapsed_optional_ns(candidate_step_started));
+            let Some(document_id) = candidate else {
+                break;
+            };
+            explain.candidate_documents = explain.candidate_documents.saturating_add(1);
+            if explain.candidate_documents > u64::try_from(MAX_QUERY_CANDIDATES).unwrap_or(u64::MAX)
+            {
+                return Err(EngineError::ResourceExhausted);
             }
+            candidate_target = document_id.checked_add(1);
             let resolution_started = timing_enabled.then(Instant::now);
             let entry = if let Some(entry) = state.current_documents.lookup(document_id)? {
                 explain.primary_generation_probes =
@@ -2451,7 +2445,7 @@ impl CollectionStore {
             && state
                 .equality
                 .as_ref()
-                .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+                .is_none_or(|delta| delta.can_add(equality_terms, document_id).is_ok())
             && state
                 .range
                 .as_ref()
@@ -2466,7 +2460,7 @@ impl CollectionStore {
             && state
                 .equality
                 .as_ref()
-                .is_none_or(|delta| delta.can_add(equality_terms).is_ok())
+                .is_none_or(|delta| delta.can_add(equality_terms, document_id).is_ok())
             && state
                 .range
                 .as_ref()
@@ -4184,17 +4178,6 @@ fn query_record_value(
     })
 }
 
-fn expression_contains_not(expression: &CompiledExpression) -> bool {
-    match expression {
-        CompiledExpression::Equals(_) | CompiledExpression::Range(_) => false,
-        CompiledExpression::Residual { .. } => true,
-        CompiledExpression::And(children) | CompiledExpression::Or(children) => {
-            children.iter().any(expression_contains_not)
-        }
-        CompiledExpression::Not(_) => true,
-    }
-}
-
 fn expression_has_index_anchor(expression: &CompiledExpression) -> bool {
     match expression {
         CompiledExpression::Equals(_) | CompiledExpression::Range(_) => true,
@@ -4228,289 +4211,635 @@ fn expression_has_negated_residual(expression: &CompiledExpression) -> bool {
     }
 }
 
-const ROARING_CANDIDATE_THRESHOLD: usize = 4_096;
 const LIMIT_AWARE_DRIVING_MULTIPLIER: u64 = 8;
+const RANGE_EAGER_FULL_RESULT_MINIMUM: u64 = 4_096;
 
-#[derive(Clone, Debug)]
-enum CandidateSet {
-    Tree(BTreeSet<u64>),
-    Roaring(RoaringTreemap),
+fn should_eagerly_collect_range(estimate: u64, result_limit: usize) -> bool {
+    estimate >= RANGE_EAGER_FULL_RESULT_MINIMUM
+        && u64::try_from(result_limit)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2)
+            >= estimate
 }
 
-impl CandidateSet {
-    fn new() -> Self {
-        Self::Tree(BTreeSet::new())
+trait CandidateCursor {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError>;
+}
+
+#[derive(Default)]
+struct CandidateWorkBudget {
+    steps: usize,
+}
+
+impl CandidateWorkBudget {
+    fn charge(&mut self) -> Result<(), EngineError> {
+        self.charge_many(1)
     }
 
-    fn from_ids(ids: Vec<u64>) -> Self {
-        if ids.len() >= ROARING_CANDIDATE_THRESHOLD {
-            Self::Roaring(ids.into_iter().collect())
+    fn charge_many(&mut self, count: usize) -> Result<(), EngineError> {
+        self.steps = self.steps.saturating_add(count);
+        if self.steps > MAX_QUERY_CANDIDATES {
+            Err(EngineError::ResourceExhausted)
         } else {
-            Self::Tree(ids.into_iter().collect())
+            Ok(())
         }
     }
+}
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Tree(values) => values.len(),
-            Self::Roaring(values) => usize::try_from(values.len()).unwrap_or(usize::MAX),
+struct CandidatePlan<'a> {
+    cursor: Box<dyn CandidateCursor + 'a>,
+    estimate: u64,
+}
+
+struct ImmutableEqualityCandidateCursor<'a> {
+    inner: EqualityPostingCursor<'a>,
+}
+
+impl CandidateCursor for ImmutableEqualityCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let candidate = self.inner.next_at_or_after(target)?;
+        if candidate.is_some() {
+            work.charge()?;
         }
+        Ok(candidate)
+    }
+}
+
+struct MutableEqualityCandidateCursor<'a> {
+    inner: MutableEqualityPostingCursor<'a>,
+}
+
+impl CandidateCursor for MutableEqualityCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let candidate = self.inner.next_at_or_after(target)?;
+        if candidate.is_some() {
+            work.charge()?;
+        }
+        Ok(candidate)
+    }
+}
+
+struct ImmutableRangeCandidateCursor<'a> {
+    inner: RangePostingCursor<'a>,
+}
+
+impl CandidateCursor for ImmutableRangeCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let candidate = self.inner.next_at_or_after(target)?;
+        let seek_work = self.inner.take_last_work();
+        work.charge_many(seek_work.saturating_add(usize::from(candidate.is_some())))?;
+        Ok(candidate)
+    }
+}
+
+struct MutableRangeCandidateCursor<'a> {
+    inner: MutableRangePostingCursor<'a>,
+}
+
+impl CandidateCursor for MutableRangeCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let candidate = self.inner.next_at_or_after(target)?;
+        let seek_work = self.inner.take_last_work();
+        work.charge_many(seek_work.saturating_add(usize::from(candidate.is_some())))?;
+        Ok(candidate)
+    }
+}
+
+struct MutableDocumentCandidateCursor<'a> {
+    inner: MutableDocumentPostingCursor<'a>,
+}
+
+impl CandidateCursor for MutableDocumentCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let candidate = self.inner.next_at_or_after(target)?;
+        let seek_work = self.inner.take_last_work();
+        work.charge_many(seek_work.saturating_add(usize::from(candidate.is_some())))?;
+        Ok(candidate)
+    }
+}
+
+struct OwnedCandidateCursor {
+    ids: Vec<u64>,
+    position: usize,
+}
+
+impl OwnedCandidateCursor {
+    fn new(mut ids: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self { ids, position: 0 }
     }
 
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Tree(values) => values.is_empty(),
-            Self::Roaring(values) => values.is_empty(),
-        }
+    fn from_sorted_unique(ids: Vec<u64>) -> Self {
+        debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        Self { ids, position: 0 }
     }
+}
 
-    fn insert(&mut self, value: u64) {
-        match self {
-            Self::Tree(values) => {
-                values.insert(value);
-                self.promote_if_needed();
+impl CandidateCursor for OwnedCandidateCursor {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let remaining = &self.ids[self.position..];
+        self.position = self
+            .position
+            .saturating_add(remaining.partition_point(|id| *id < target));
+        let candidate = self.ids.get(self.position).copied();
+        if candidate.is_some() {
+            work.charge()?;
+        }
+        Ok(candidate)
+    }
+}
+
+struct SealedUniverseCursor<'a> {
+    documents: &'a DocumentTable,
+    current: Option<u64>,
+}
+
+impl CandidateCursor for SealedUniverseCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        if self.current.is_some_and(|current| current >= target) {
+            work.charge()?;
+            return Ok(self.current);
+        }
+        let mut document_id = target.max(self.documents.minimum_document_id());
+        while document_id <= self.documents.maximum_document_id() {
+            work.charge()?;
+            if self
+                .documents
+                .get(document_id)?
+                .is_some_and(|entry| entry.flags & 2 == 0)
+            {
+                self.current = Some(document_id);
+                return Ok(self.current);
             }
-            Self::Roaring(values) => {
-                values.insert(value);
+            let Some(next) = document_id.checked_add(1) else {
+                break;
+            };
+            document_id = next;
+        }
+        self.current = None;
+        Ok(None)
+    }
+}
+
+struct UnionCandidateCursor<'a> {
+    children: Vec<Box<dyn CandidateCursor + 'a>>,
+}
+
+impl CandidateCursor for UnionCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        let mut next = None;
+        for child in &mut self.children {
+            if let Some(candidate) = child.next_at_or_after(target, work)? {
+                next = Some(next.map_or(candidate, |current: u64| current.min(candidate)));
             }
         }
+        Ok(next)
     }
+}
 
-    fn union_assign(&mut self, other: Self) {
-        match other {
-            Self::Tree(right) => match self {
-                Self::Tree(left) => {
-                    left.extend(right);
-                    self.promote_if_needed();
+struct IntersectionCandidateCursor<'a> {
+    positive: Vec<Box<dyn CandidateCursor + 'a>>,
+    excluded: Vec<Box<dyn CandidateCursor + 'a>>,
+}
+
+impl CandidateCursor for IntersectionCandidateCursor<'_> {
+    fn next_at_or_after(
+        &mut self,
+        target: u64,
+        work: &mut CandidateWorkBudget,
+    ) -> Result<Option<u64>, EngineError> {
+        if self.positive.is_empty() {
+            return Ok(None);
+        }
+        let mut candidate = target;
+        loop {
+            let mut aligned = true;
+            for child in &mut self.positive {
+                let Some(child_candidate) = child.next_at_or_after(candidate, work)? else {
+                    return Ok(None);
+                };
+                if child_candidate > candidate {
+                    candidate = child_candidate;
+                    aligned = false;
                 }
-                Self::Roaring(left) => {
-                    left.extend(right);
-                }
-            },
-            Self::Roaring(right) => match self {
-                Self::Tree(left) => {
-                    let mut combined: RoaringTreemap = std::mem::take(left).into_iter().collect();
-                    combined |= right;
-                    *self = Self::Roaring(combined);
-                }
-                Self::Roaring(left) => {
-                    *left |= right;
-                }
-            },
-        }
-    }
-
-    fn intersect_assign(&mut self, other: &Self) {
-        let replacement = match (&mut *self, other) {
-            (Self::Tree(left), Self::Tree(right)) => {
-                left.retain(|value| right.contains(value));
-                None
             }
-            (Self::Tree(left), Self::Roaring(right)) => {
-                left.retain(|value| right.contains(*value));
-                None
+            if !aligned {
+                continue;
             }
-            (Self::Roaring(left), Self::Tree(right)) => Some(Self::Tree(
-                right
-                    .iter()
-                    .filter(|value| left.contains(**value))
-                    .copied()
-                    .collect(),
-            )),
-            (Self::Roaring(left), Self::Roaring(right)) => {
-                *left &= right;
-                None
-            }
-        };
-        if let Some(replacement) = replacement {
-            *self = replacement;
-        } else {
-            self.demote_if_needed();
-        }
-    }
-
-    fn difference(&self, excluded: &Self) -> Self {
-        let mut result = self.clone();
-        match (&mut result, excluded) {
-            (Self::Tree(left), Self::Tree(right)) => left.retain(|value| !right.contains(value)),
-            (Self::Tree(left), Self::Roaring(right)) => {
-                left.retain(|value| !right.contains(*value));
-            }
-            (Self::Roaring(left), Self::Tree(right)) => {
-                for value in right {
-                    left.remove(*value);
+            let mut rejected = false;
+            for child in &mut self.excluded {
+                if child.next_at_or_after(candidate, work)? == Some(candidate) {
+                    rejected = true;
+                    break;
                 }
             }
-            (Self::Roaring(left), Self::Roaring(right)) => {
-                *left -= right;
+            if !rejected {
+                return Ok(Some(candidate));
             }
-        }
-        result.demote_if_needed();
-        result
-    }
-
-    fn promote_if_needed(&mut self) {
-        if matches!(self, Self::Tree(values) if values.len() >= ROARING_CANDIDATE_THRESHOLD)
-            && let Self::Tree(values) = std::mem::take(self)
-        {
-            *self = Self::Roaring(values.into_iter().collect());
-        }
-    }
-
-    fn demote_if_needed(&mut self) {
-        if matches!(self, Self::Roaring(values) if values.len() < ROARING_CANDIDATE_THRESHOLD as u64)
-            && let Self::Roaring(values) = std::mem::take(self)
-        {
-            *self = Self::Tree(values.into_iter().collect());
+            let Some(next) = candidate.checked_add(1) else {
+                return Ok(None);
+            };
+            candidate = next;
         }
     }
 }
 
-impl Default for CandidateSet {
-    fn default() -> Self {
-        Self::new()
+fn immutable_universe_plan(sealed: &SealedGeneration) -> CandidatePlan<'_> {
+    let minimum = sealed.documents.minimum_document_id();
+    let maximum = sealed.documents.maximum_document_id();
+    CandidatePlan {
+        cursor: Box::new(SealedUniverseCursor {
+            documents: &sealed.documents,
+            current: None,
+        }),
+        estimate: maximum.saturating_sub(minimum).saturating_add(1),
     }
 }
 
-enum CandidateIntoIter {
-    Tree(std::collections::btree_set::IntoIter<u64>),
-    Roaring(Box<roaring::treemap::IntoIter>),
+fn mutable_universe_plan<'a>(
+    documents: &'a MutableDocumentDelta,
+    _visible: u64,
+    _now: i64,
+    _explain: &mut QueryExplain,
+) -> Result<CandidatePlan<'a>, EngineError> {
+    let estimate = documents.cardinality();
+    let cursor = documents.posting_cursor()?.map_or_else(
+        || Box::new(OwnedCandidateCursor::new(Vec::new())) as Box<dyn CandidateCursor>,
+        |inner| Box::new(MutableDocumentCandidateCursor { inner }) as Box<dyn CandidateCursor>,
+    );
+    Ok(CandidatePlan { cursor, estimate })
 }
 
-impl Iterator for CandidateIntoIter {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Tree(values) => values.next(),
-            Self::Roaring(values) => values.next(),
-        }
+fn union_plan<'a>(mut plans: Vec<CandidatePlan<'a>>) -> CandidatePlan<'a> {
+    if plans.len() == 1 {
+        return plans.pop().unwrap_or_else(|| CandidatePlan {
+            cursor: Box::new(OwnedCandidateCursor::new(Vec::new())),
+            estimate: 0,
+        });
+    }
+    let estimate = plans
+        .iter()
+        .fold(0_u64, |total, plan| total.saturating_add(plan.estimate));
+    CandidatePlan {
+        cursor: Box::new(UnionCandidateCursor {
+            children: plans.into_iter().map(|plan| plan.cursor).collect(),
+        }),
+        estimate,
     }
 }
 
-impl IntoIterator for CandidateSet {
-    type Item = u64;
-    type IntoIter = CandidateIntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        match self {
-            Self::Tree(values) => CandidateIntoIter::Tree(values.into_iter()),
-            Self::Roaring(values) => CandidateIntoIter::Roaring(Box::new(values.into_iter())),
-        }
+fn intersection_plan<'a>(
+    mut positive: Vec<CandidatePlan<'a>>,
+    excluded: Vec<CandidatePlan<'a>>,
+) -> CandidatePlan<'a> {
+    if positive.len() == 1 && excluded.is_empty() {
+        return positive.pop().unwrap_or_else(|| CandidatePlan {
+            cursor: Box::new(OwnedCandidateCursor::new(Vec::new())),
+            estimate: 0,
+        });
+    }
+    let estimate = positive.iter().map(|plan| plan.estimate).min().unwrap_or(0);
+    CandidatePlan {
+        cursor: Box::new(IntersectionCandidateCursor {
+            positive: positive.into_iter().map(|plan| plan.cursor).collect(),
+            excluded: excluded.into_iter().map(|plan| plan.cursor).collect(),
+        }),
+        estimate,
     }
 }
 
-fn sealed_universe(sealed: &SealedGeneration) -> Result<CandidateSet, EngineError> {
-    let mut universe = CandidateSet::new();
-    for document_id in
-        sealed.documents.minimum_document_id()..=sealed.documents.maximum_document_id()
-    {
-        if sealed
-            .documents
-            .get(document_id)?
-            .is_some_and(|entry| entry.flags & 2 == 0)
-        {
-            universe.insert(document_id);
-        }
-    }
-    Ok(universe)
-}
-
-fn evaluate_immutable_expression(
+#[allow(clippy::too_many_arguments)]
+fn build_immutable_candidate_plan<'a>(
     expression: &CompiledExpression,
-    index: &EqualityIndex,
-    range: Option<&RangeIndex>,
-    universe: &CandidateSet,
+    index: &'a EqualityIndex,
+    range: Option<&'a RangeIndex>,
+    sealed: &'a SealedGeneration,
     explain: &mut QueryExplain,
     result_limit: usize,
     allow_driving_conjunct: bool,
-) -> Result<CandidateSet, EngineError> {
+) -> Result<CandidatePlan<'a>, EngineError> {
+    let universe_estimate = sealed
+        .documents
+        .maximum_document_id()
+        .saturating_sub(sealed.documents.minimum_document_id())
+        .saturating_add(1);
     Ok(match expression {
         CompiledExpression::Equals(term) => {
             explain.immutable_posting_lookups = explain.immutable_posting_lookups.saturating_add(1);
-            index
-                .lookup(term)?
-                .map_or_else(CandidateSet::new, |(_, ids)| CandidateSet::from_ids(ids))
+            let estimate = index.cardinality(term)?;
+            let cursor = index.posting_cursor(term)?.map_or_else(
+                || Box::new(OwnedCandidateCursor::new(Vec::new())) as Box<dyn CandidateCursor>,
+                |inner| {
+                    Box::new(ImmutableEqualityCandidateCursor { inner }) as Box<dyn CandidateCursor>
+                },
+            );
+            CandidatePlan { cursor, estimate }
         }
-        CompiledExpression::Range(term) => CandidateSet::from_ids(
-            range
-                .ok_or(EngineError::Schema("range index is unavailable"))?
-                .lookup(term)?,
-        ),
-        CompiledExpression::Residual { .. } => universe.clone(),
+        CompiledExpression::Range(term) => {
+            let range = range.ok_or(EngineError::Schema("range index is unavailable"))?;
+            let eager_possible = u64::try_from(result_limit)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2)
+                >= RANGE_EAGER_FULL_RESULT_MINIMUM;
+            let eager_estimate = eager_possible
+                .then(|| range.estimated_cardinality(term))
+                .transpose()?;
+            let (cursor, estimate) = if eager_estimate
+                .is_some_and(|estimate| should_eagerly_collect_range(estimate, result_limit))
+            {
+                let ids = range.lookup(term)?;
+                let estimate = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+                (
+                    Box::new(OwnedCandidateCursor::from_sorted_unique(ids))
+                        as Box<dyn CandidateCursor>,
+                    estimate,
+                )
+            } else if let Some(inner) = range.posting_cursor(term)? {
+                let estimate = inner.estimated_cardinality();
+                (
+                    Box::new(ImmutableRangeCandidateCursor { inner }) as Box<dyn CandidateCursor>,
+                    estimate,
+                )
+            } else {
+                let ids = range.lookup(term)?;
+                let estimate = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+                (
+                    Box::new(OwnedCandidateCursor::from_sorted_unique(ids))
+                        as Box<dyn CandidateCursor>,
+                    estimate,
+                )
+            };
+            CandidatePlan { cursor, estimate }
+        }
+        CompiledExpression::Residual { .. } => immutable_universe_plan(sealed),
         CompiledExpression::And(children) => {
             let mut ordered = children
                 .iter()
                 .map(|child| {
-                    immutable_cardinality_estimate(child, index, range, universe.len())
-                        .map(|estimate| (estimate, child))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
-            let mut ordered = ordered.into_iter();
-            let first = ordered.next();
-            let first_estimate = first.as_ref().map_or(0, |(estimate, _)| *estimate);
-            let mut result = first
-                .map(|(_, child)| {
-                    evaluate_immutable_expression(
+                    immutable_cardinality_estimate(
                         child,
                         index,
                         range,
-                        universe,
+                        usize::try_from(universe_estimate).unwrap_or(usize::MAX),
+                    )
+                    .map(|estimate| (estimate, child))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
+            if let Some((estimate, child)) = ordered.first()
+                && allow_driving_conjunct
+                && should_use_driving_conjunct(*estimate, result_limit)
+            {
+                return build_immutable_candidate_plan(
+                    child,
+                    index,
+                    range,
+                    sealed,
+                    explain,
+                    result_limit,
+                    allow_driving_conjunct,
+                );
+            }
+            let mut positive = Vec::new();
+            let mut excluded = Vec::new();
+            for (_, child) in ordered {
+                match child {
+                    CompiledExpression::Residual { .. } => {}
+                    CompiledExpression::Not(exclusion) => {
+                        excluded.push(build_immutable_candidate_plan(
+                            exclusion,
+                            index,
+                            range,
+                            sealed,
+                            explain,
+                            result_limit,
+                            false,
+                        )?)
+                    }
+                    other => positive.push(build_immutable_candidate_plan(
+                        other,
+                        index,
+                        range,
+                        sealed,
+                        explain,
+                        result_limit,
+                        allow_driving_conjunct,
+                    )?),
+                }
+            }
+            if positive.is_empty() {
+                positive.push(immutable_universe_plan(sealed));
+            }
+            positive.sort_unstable_by_key(|plan| plan.estimate);
+            intersection_plan(positive, excluded)
+        }
+        CompiledExpression::Or(children) => union_plan(
+            children
+                .iter()
+                .map(|child| {
+                    build_immutable_candidate_plan(
+                        child,
+                        index,
+                        range,
+                        sealed,
                         explain,
                         result_limit,
                         allow_driving_conjunct,
                     )
                 })
-                .transpose()?
-                .unwrap_or_default();
-            if allow_driving_conjunct && should_use_driving_conjunct(first_estimate, result_limit) {
-                return Ok(result);
-            }
-            for (_, child) in ordered {
-                if result.is_empty() {
-                    break;
-                }
-                let set = evaluate_immutable_expression(
-                    child,
-                    index,
-                    range,
-                    universe,
-                    explain,
-                    result_limit,
-                    allow_driving_conjunct,
-                )?;
-                result.intersect_assign(&set);
-            }
-            result
-        }
-        CompiledExpression::Or(children) => {
-            let mut result = CandidateSet::new();
-            for child in children {
-                result.union_assign(evaluate_immutable_expression(
-                    child,
-                    index,
-                    range,
-                    universe,
-                    explain,
-                    result_limit,
-                    allow_driving_conjunct,
-                )?);
-            }
-            result
-        }
-        CompiledExpression::Not(child) => {
-            let excluded = evaluate_immutable_expression(
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        CompiledExpression::Not(child) => intersection_plan(
+            vec![immutable_universe_plan(sealed)],
+            vec![build_immutable_candidate_plan(
                 child,
                 index,
                 range,
-                universe,
+                sealed,
                 explain,
                 result_limit,
                 false,
-            )?;
-            universe.difference(&excluded)
+            )?],
+        ),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mutable_candidate_plan<'a>(
+    expression: &CompiledExpression,
+    index: &'a MutableEqualityDelta,
+    range: Option<&'a MutableRangeDelta>,
+    documents: &'a MutableDocumentDelta,
+    visible: u64,
+    now: i64,
+    explain: &mut QueryExplain,
+    result_limit: usize,
+    allow_driving_conjunct: bool,
+) -> Result<CandidatePlan<'a>, EngineError> {
+    Ok(match expression {
+        CompiledExpression::Equals(term) => {
+            let estimate = index.cardinality(term)?;
+            let cursor = index.posting_cursor(term)?.map_or_else(
+                || Box::new(OwnedCandidateCursor::new(Vec::new())) as Box<dyn CandidateCursor>,
+                |inner| {
+                    Box::new(MutableEqualityCandidateCursor { inner }) as Box<dyn CandidateCursor>
+                },
+            );
+            CandidatePlan { cursor, estimate }
         }
+        CompiledExpression::Range(term) => {
+            let range = range.ok_or(EngineError::Schema("range index is unavailable"))?;
+            let estimate = range.estimated_cardinality(term)?;
+            if should_eagerly_collect_range(estimate, result_limit) {
+                let ids = range.lookup(term)?;
+                CandidatePlan {
+                    estimate: u64::try_from(ids.len()).unwrap_or(u64::MAX),
+                    cursor: Box::new(OwnedCandidateCursor::from_sorted_unique(ids)),
+                }
+            } else {
+                let requested_batch = result_limit.saturating_mul(8).max(64);
+                CandidatePlan {
+                    cursor: Box::new(MutableRangeCandidateCursor {
+                        inner: range.posting_cursor(term, requested_batch)?,
+                    }),
+                    estimate,
+                }
+            }
+        }
+        CompiledExpression::Residual { .. } => {
+            mutable_universe_plan(documents, visible, now, explain)?
+        }
+        CompiledExpression::And(children) => {
+            let mut ordered = children
+                .iter()
+                .map(|child| {
+                    mutable_cardinality_estimate(child, index, range, MAX_QUERY_CANDIDATES)
+                        .map(|estimate| (estimate, child))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
+            if let Some((estimate, child)) = ordered.first()
+                && allow_driving_conjunct
+                && should_use_driving_conjunct(*estimate, result_limit)
+            {
+                return build_mutable_candidate_plan(
+                    child,
+                    index,
+                    range,
+                    documents,
+                    visible,
+                    now,
+                    explain,
+                    result_limit,
+                    allow_driving_conjunct,
+                );
+            }
+            let mut positive = Vec::new();
+            let mut excluded = Vec::new();
+            for (_, child) in ordered {
+                match child {
+                    CompiledExpression::Residual { .. } => {}
+                    CompiledExpression::Not(exclusion) => {
+                        excluded.push(build_mutable_candidate_plan(
+                            exclusion,
+                            index,
+                            range,
+                            documents,
+                            visible,
+                            now,
+                            explain,
+                            result_limit,
+                            false,
+                        )?)
+                    }
+                    other => positive.push(build_mutable_candidate_plan(
+                        other,
+                        index,
+                        range,
+                        documents,
+                        visible,
+                        now,
+                        explain,
+                        result_limit,
+                        allow_driving_conjunct,
+                    )?),
+                }
+            }
+            if positive.is_empty() {
+                positive.push(mutable_universe_plan(documents, visible, now, explain)?);
+            }
+            positive.sort_unstable_by_key(|plan| plan.estimate);
+            intersection_plan(positive, excluded)
+        }
+        CompiledExpression::Or(children) => union_plan(
+            children
+                .iter()
+                .map(|child| {
+                    build_mutable_candidate_plan(
+                        child,
+                        index,
+                        range,
+                        documents,
+                        visible,
+                        now,
+                        explain,
+                        result_limit,
+                        allow_driving_conjunct,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        CompiledExpression::Not(child) => intersection_plan(
+            vec![mutable_universe_plan(documents, visible, now, explain)?],
+            vec![build_mutable_candidate_plan(
+                child,
+                index,
+                range,
+                documents,
+                visible,
+                now,
+                explain,
+                result_limit,
+                false,
+            )?],
+        ),
     })
 }
 
@@ -4553,88 +4882,6 @@ fn immutable_cardinality_estimate(
                 immutable_cardinality_estimate(child, index, range, universe)?
                     .min(u64::try_from(universe).unwrap_or(u64::MAX)),
             )
-        }
-    })
-}
-
-fn evaluate_mutable_expression(
-    expression: &CompiledExpression,
-    index: &MutableEqualityDelta,
-    range: Option<&MutableRangeDelta>,
-    universe: &CandidateSet,
-    result_limit: usize,
-    allow_driving_conjunct: bool,
-) -> Result<CandidateSet, EngineError> {
-    Ok(match expression {
-        CompiledExpression::Equals(term) => CandidateSet::from_ids(index.lookup(term)?),
-        CompiledExpression::Range(term) => CandidateSet::from_ids(
-            range
-                .ok_or(EngineError::Schema("range index is unavailable"))?
-                .lookup(term)?,
-        ),
-        CompiledExpression::Residual { .. } => universe.clone(),
-        CompiledExpression::And(children) => {
-            let mut ordered = children
-                .iter()
-                .map(|child| {
-                    mutable_cardinality_estimate(child, index, range, universe.len())
-                        .map(|estimate| (estimate, child))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            ordered.sort_unstable_by_key(|(estimate, _)| *estimate);
-            let mut ordered = ordered.into_iter();
-            let first = ordered.next();
-            let first_estimate = first.as_ref().map_or(0, |(estimate, _)| *estimate);
-            let mut result = first
-                .map(|(_, child)| {
-                    evaluate_mutable_expression(
-                        child,
-                        index,
-                        range,
-                        universe,
-                        result_limit,
-                        allow_driving_conjunct,
-                    )
-                })
-                .transpose()?
-                .unwrap_or_default();
-            if allow_driving_conjunct && should_use_driving_conjunct(first_estimate, result_limit) {
-                return Ok(result);
-            }
-            for (_, child) in ordered {
-                if result.is_empty() {
-                    break;
-                }
-                let set = evaluate_mutable_expression(
-                    child,
-                    index,
-                    range,
-                    universe,
-                    result_limit,
-                    allow_driving_conjunct,
-                )?;
-                result.intersect_assign(&set);
-            }
-            result
-        }
-        CompiledExpression::Or(children) => {
-            let mut result = CandidateSet::new();
-            for child in children {
-                result.union_assign(evaluate_mutable_expression(
-                    child,
-                    index,
-                    range,
-                    universe,
-                    result_limit,
-                    allow_driving_conjunct,
-                )?);
-            }
-            result
-        }
-        CompiledExpression::Not(child) => {
-            let excluded =
-                evaluate_mutable_expression(child, index, range, universe, result_limit, false)?;
-            universe.difference(&excluded)
         }
     })
 }
@@ -4818,14 +5065,6 @@ fn record_visible(metadata: RecordMetadata, visible: u64, now: i64) -> bool {
     !metadata.tombstone
         && metadata.commit_sequence <= visible
         && metadata
-            .effective_expiration_utc_micros
-            .is_none_or(|expiration| now < expiration)
-}
-
-fn primary_record_visible(record: PrimaryRecordRef, visible: u64, now: i64) -> bool {
-    !record.tombstone
-        && record.commit_sequence <= visible
-        && record
             .effective_expiration_utc_micros
             .is_none_or(|expiration| now < expiration)
 }
@@ -5557,29 +5796,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_candidate_sets_promote_and_preserve_boolean_results() {
-        let mut candidates = CandidateSet::from_ids(
-            (0..u64::try_from(ROARING_CANDIDATE_THRESHOLD - 1).unwrap_or(u64::MAX)).collect(),
-        );
-        assert!(matches!(candidates, CandidateSet::Tree(_)));
-        candidates.union_assign(CandidateSet::from_ids(vec![
-            u64::try_from(ROARING_CANDIDATE_THRESHOLD - 1).unwrap_or(u64::MAX),
-        ]));
-        assert!(matches!(candidates, CandidateSet::Roaring(_)));
-
-        let retained = CandidateSet::from_ids(vec![2, 4, 8]);
-        candidates.intersect_assign(&retained);
-        assert!(matches!(candidates, CandidateSet::Tree(_)));
-        assert_eq!(
-            candidates.clone().into_iter().collect::<Vec<_>>(),
-            vec![2, 4, 8]
-        );
-
-        let remaining = candidates.difference(&CandidateSet::from_ids(vec![4]));
-        assert_eq!(remaining.into_iter().collect::<Vec<_>>(), vec![2, 8]);
-    }
-
-    #[test]
     fn sealed_document_router_binary_routes_disjoint_ranges_and_rejects_overlap() {
         let router = SealedDocumentRouter::from_ranges([(1, 10), (20, 29), (40, 49)]);
         assert_eq!(router.disjoint_candidate(1), Some(Some(0)));
@@ -5589,6 +5805,41 @@ mod tests {
 
         let overlapping = SealedDocumentRouter::from_ranges([(1, 20), (10, 29)]);
         assert_eq!(overlapping.disjoint_candidate(15), None);
+    }
+
+    #[test]
+    fn lazy_boolean_cursors_merge_intersect_exclude_and_deduplicate() {
+        let owned = |ids: Vec<u64>| CandidatePlan {
+            estimate: u64::try_from(ids.len()).unwrap_or(u64::MAX),
+            cursor: Box::new(OwnedCandidateCursor::new(ids)),
+        };
+        let mut intersection = intersection_plan(
+            vec![owned(vec![1, 3, 5, 7]), owned(vec![3, 4, 5, 8])],
+            vec![owned(vec![5])],
+        )
+        .cursor;
+        let mut work = CandidateWorkBudget::default();
+        assert_eq!(
+            intersection
+                .next_at_or_after(1, &mut work)
+                .expect("intersection"),
+            Some(3)
+        );
+        assert_eq!(
+            intersection
+                .next_at_or_after(4, &mut work)
+                .expect("excluded intersection"),
+            None
+        );
+
+        let mut union = union_plan(vec![owned(vec![1, 3, 5]), owned(vec![1, 2, 5])]).cursor;
+        let mut actual = Vec::new();
+        let mut target = 1_u64;
+        while let Some(candidate) = union.next_at_or_after(target, &mut work).expect("union") {
+            actual.push(candidate);
+            target = candidate.saturating_add(1);
+        }
+        assert_eq!(actual, vec![1, 2, 3, 5]);
     }
 
     #[test]

@@ -653,6 +653,7 @@ async fn resp3_pipeline_uses_real_point_read_dispatcher_and_survives_restart() {
         .await
         .expect("read recovered value");
     assert_eq!(line, ":42\r\n");
+    drop(reader);
     restarted.shutdown().await.expect("restart shutdown");
 }
 

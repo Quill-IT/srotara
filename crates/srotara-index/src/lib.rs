@@ -6,13 +6,14 @@ mod mutable_equality;
 mod range;
 
 pub use equality::{
-    EqualityBuilder, EqualityError, EqualityIndex, EqualityTerm, PostingRepresentation,
-    PublishedEquality,
+    EqualityBuilder, EqualityError, EqualityIndex, EqualityPostingCursor, EqualityTerm,
+    PostingRepresentation, PublishedEquality,
 };
-pub use mutable_document::MutableDocumentDelta;
-pub use mutable_equality::MutableEqualityDelta;
+pub use mutable_document::{MutableDocumentDelta, MutableDocumentPostingCursor};
+pub use mutable_equality::{MutableEqualityDelta, MutableEqualityPostingCursor};
 pub use range::{
-    MutableRangeDelta, RangeBound, RangeBuilder, RangeEntry, RangeError, RangeIndex, RangeTerm,
+    MutableRangeDelta, MutableRangePostingCursor, RangeBound, RangeBuilder, RangeEntry, RangeError,
+    RangeIndex, RangePostingCursor, RangeTerm,
 };
 
 use std::path::Path;

@@ -13,6 +13,7 @@ srotara-catalog.workspace = true
 srotara-cluster.workspace = true
 srotara-functions.workspace = true
 srotara-engine.workspace = true
+srotara-index.workspace = true
 srotara-query.workspace = true
 srotara-storage.workspace = true
 clap.workspace = true
@@ -76,6 +77,18 @@ path = "src/bin/distributed_reduce_load.rs"
 [[bin]]
 name = "engine-hot-path-bench"
 path = "src/bin/engine_hot_path_bench.rs"
+
+[[bin]]
+name = "mutable-equality-write-bench"
+path = "src/bin/mutable_equality_write_bench.rs"
+
+[[bin]]
+name = "mutable-document-write-bench"
+path = "src/bin/mutable_document_write_bench.rs"
+
+[[bin]]
+name = "range-publish-bench"
+path = "src/bin/range_publish_bench.rs"
 
 [[bin]]
 name = "open-loop-load"

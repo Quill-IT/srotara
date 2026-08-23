@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "benchmark": "immutable-range-publish",
+  "timestamp_epoch_seconds": 1787501789,
+  "entries": 50000,
+  "iterations": 10,
+  "file_bytes": 2000112,
+  "build_latency_nanoseconds": {
+    "minimum": 11018240,
+    "p50": 11108351,
+    "p95": 14442495,
+    "p99": 14442495,
+    "p999": 14442495,
+    "maximum": 14442495
+  },
+  "publish_latency_nanoseconds": {
+    "minimum": 24363008,
+    "p50": 30654463,
+    "p95": 36700159,
+    "p99": 36700159,
+    "p999": 36700159,
+    "maximum": 36700159
+  },
+  "checksum": 2046114576
+}

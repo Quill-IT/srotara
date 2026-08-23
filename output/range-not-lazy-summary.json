@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "aggregation": "median of five fresh-process release runs",
+  "records": 50000,
+  "iterations": 1000,
+  "generation_bytes": 134217728,
+  "latency_unit": "nanoseconds",
+  "selected_workloads": [
+    {
+      "name": "candidate-mutable-standalone-not-limit-1",
+      "before": { "p50": 2564095, "p95": 2971647, "p99": 3178495, "p999": 3532799 },
+      "after": { "p50": 3301, "p95": 3401, "p99": 3501, "p999": 7203 },
+      "p50_speedup": 776.76
+    },
+    {
+      "name": "candidate-mutable-standalone-not-limit-10",
+      "before": { "p50": 2394111, "p95": 2914303, "p99": 3192831, "p999": 3508223 },
+      "after": { "p50": 14503, "p95": 15703, "p99": 18911, "p999": 25407 },
+      "p50_speedup": 165.08
+    },
+    {
+      "name": "candidate-mutable-standalone-not-limit-100",
+      "before": { "p50": 2486271, "p95": 2963455, "p99": 3213311, "p999": 3522559 },
+      "after": { "p50": 109439, "p95": 129663, "p99": 179839, "p999": 203519 },
+      "p50_speedup": 22.72
+    },
+    {
+      "name": "candidate-mutable-standalone-not-limit-max",
+      "before": { "p50": 15572991, "p95": 16138239, "p99": 16138239, "p999": 16138239 },
+      "after": { "p50": 12550143, "p95": 13066239, "p99": 13066239, "p999": 13066239 },
+      "p50_speedup": 1.24
+    },
+    {
+      "name": "candidate-sealed-standalone-not-limit-1",
+      "before": { "p50": 2353151, "p95": 2807807, "p99": 3037183, "p999": 3344383 },
+      "after": { "p50": 3001, "p95": 3301, "p99": 3601, "p999": 8103 },
+      "p50_speedup": 784.12
+    },
+    {
+      "name": "candidate-mutable-range-10000-limit-1",
+      "before": { "p50": 323583, "p95": 374015, "p99": 431103, "p999": 537087 },
+      "after": { "p50": 296703, "p95": 338175, "p99": 390911, "p999": 462335 },
+      "p50_speedup": 1.09
+    },
+    {
+      "name": "candidate-mutable-range-10000-limit-100",
+      "before": { "p50": 428799, "p95": 509439, "p99": 607231, "p999": 825343 },
+      "after": { "p50": 410111, "p95": 479231, "p99": 583167, "p999": 695295 },
+      "p50_speedup": 1.05
+    },
+    {
+      "name": "candidate-mutable-range-10000-limit-max",
+      "before": { "p50": 11829247, "p95": 12763135, "p99": 12763135, "p999": 12763135 },
+      "after": { "p50": 11943935, "p95": 12754943, "p99": 12754943, "p999": 12754943 },
+      "p50_speedup": 0.99
+    },
+    {
+      "name": "candidate-sealed-range-10000-limit-1",
+      "before": { "p50": 319231, "p95": 371967, "p99": 465151, "p999": 652287 },
+      "after": { "p50": 296959, "p95": 336639, "p99": 403967, "p999": 502271 },
+      "p50_speedup": 1.08
+    },
+    {
+      "name": "candidate-sealed-range-10000-limit-max",
+      "before": { "p50": 11698175, "p95": 13475839, "p99": 13475839, "p999": 13475839 },
+      "after": { "p50": 11755519, "p95": 13844479, "p99": 13844479, "p999": 13844479 },
+      "p50_speedup": 1.00
+    }
+  ],
+  "cost_controls": {
+    "mutable_document_write": {
+      "operations_per_second_before": 3123516.33,
+      "operations_per_second_after": 2664350.46,
+      "throughput_change_percent": -14.7,
+      "p50_before": 100,
+      "p50_after": 200,
+      "p95_before": 1600,
+      "p95_after": 1600,
+      "p99_before": 1800,
+      "p99_after": 1900,
+      "p999_before": 2501,
+      "p999_after": 3001,
+      "used_bytes_before": 20971712,
+      "used_bytes_after": 21003616
+    },
+    "immutable_range_publish": {
+      "p50_before": 28508159,
+      "p50_after": 32931839,
+      "p99_before": 40665087,
+      "p99_after": 46563327,
+      "file_bytes_before": 2000112,
+      "file_bytes_after": 2205240
+    }
+  }
+}
